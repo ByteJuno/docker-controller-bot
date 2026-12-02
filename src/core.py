@@ -23,6 +23,7 @@ import store
 import telemetry
 import unraid
 from config import *
+from croniter import croniter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -31,14 +32,14 @@ from telebot.types import InlineKeyboardButton
 from telebot.types import InlineKeyboardMarkup
 from compose_generator import ComposeGenerator
 from formatting import (
-	EVENT_LOG_LINES, by_host, render_container_info, comparison_body, container_line, describe_exit_code, human_duration, log_excerpt, release_notes_url, telegram_head, telegram_tail, version_lines,
+	EVENT_LOG_LINES, by_host, render_container_info, comparison_body, container_line, day_and_time, describe_exit_code, human_duration, log_excerpt, release_notes_url, telegram_head, telegram_tail, version_lines,
 )
 from docker_update import container_platform, extract_container_config, image_repository, image_version, perform_update, pull_checked, stop_container, updates_in_progress
 from docker_compose_manager import (
     ComposeDetector,
     ComposeProjectManager
 )
-from schedule_manager import ScheduleManager
+from schedule_manager import ScheduleManager, is_valid_cron
 from own_container import candidates as own_container_ids
 from port_manager import PortManager
 import callback_registry
@@ -48,7 +49,7 @@ from i18n import get_text, language
 from logger import debug, error, warning
 from message_queue import MessageQueue
 
-VERSION = "5.6.1"
+VERSION = "5.7.0"
 
 _unmute_timer = None
 _mute_lock = threading.Lock()  # Lock for thread-safe mute timer operations
@@ -2076,27 +2077,205 @@ def update_interval_hours():
 	except (TypeError, ValueError):
 		return 4.0
 
-def wait_for_next_update_check():
-	"""
-	Waits out the configured interval between update checks, in short steps.
+# How long a cron of the update times can be. The cron travels in the callback
+# data of the button that removes it, and that has to fit in Telegram's 64 bytes
+# with the callback's name in front.
+MAX_UPDATE_TIME_LENGTH = 32
 
-	The interval is hours long and is read again on every step, so shortening it
-	from /settings applies during the current wait rather than after it. The wait
-	also ends early when update checks are switched off.
+# How many update times can be kept. Each is a button on its screen, and past a
+# handful the checks are better described by an interval or by a single cron.
+MAX_UPDATE_TIMES = 12
+
+def is_update_time(cron):
 	"""
+	Whether `cron` can be one of the update times: a cron /schedule would take,
+	short enough for its button, and not @reboot, which is not a time of day.
+	"""
+	return (isinstance(cron, str) and len(cron) <= MAX_UPDATE_TIME_LENGTH
+			and cron != "@reboot" and is_valid_cron(cron))
+
+def kept_update_times():
+	"""
+	Every usable update time stored, in force or not: they are kept while the
+	interval is chosen, for when fixed times are chosen again.
+	"""
+	times = store.get("bot.check_update_times")
+	if not isinstance(times, list):
+		return []
+	usable = []
+	for cron in times:
+		if not is_update_time(cron):
+			continue
+		# A file edited by hand is read as the bot would have written it.
+		cron = normalize_update_time(cron)
+		if cron not in usable:
+			usable.append(cron)
+	return sort_update_times(usable)[:MAX_UPDATE_TIMES]
+
+def update_check_times():
+	"""
+	The crons the update check runs at, or an empty list when it runs every so
+	many hours instead.
+
+	The two are one choice and never add up: at fixed times the interval is not
+	used at all. A mode of "times" with no usable time left, after a hand edit,
+	falls back to the interval rather than never checking again.
+	"""
+	if store.get("bot.check_update_mode") != "times":
+		return []
+	return kept_update_times()
+
+def save_update_times(times):
+	"""
+	Stores the update times and puts them in force. With none left the checks
+	go back to the interval: fixed times with nothing to go by would never
+	check again.
+	"""
+	store.set("bot.check_update_times", sort_update_times(times))
+	store.set("bot.check_update_mode", "times" if times else "interval")
+
+def add_update_time(cron):
+	"""
+	Adds a time to the ones kept and puts them all in force. Returns False,
+	adding nothing, when there is no room for another.
+
+	To the ones kept rather than to the ones in force: a button from an old
+	message, pressed while the interval is chosen, must not cost the times
+	kept for when fixed times are chosen again.
+	"""
+	times = kept_update_times()
+	if cron not in times:
+		if len(times) >= MAX_UPDATE_TIMES:
+			return False
+		times.append(cron)
+	save_update_times(times)
+	return True
+
+def drop_update_time(cron):
+	"""
+	Takes a time off the ones kept. The last one going takes the checks back to
+	the interval; otherwise the choice between the two stays as it was, so an
+	old button pressed while the interval is chosen does not switch it.
+	"""
+	times = [kept for kept in kept_update_times() if kept != cron]
+	store.set("bot.check_update_times", times)
+	if not times:
+		store.set("bot.check_update_mode", "interval")
+
+def daily_update_time(hour, minute=0):
+	"""The cron of every day at `hour`:`minute`, as a typed time is kept."""
+	return f"{minute} {hour} * * *"
+
+def _time_of_day(cron):
+	"""The (hour, minute) of a cron that is one time of every day, or None for any other."""
+	fields = cron.split()
+	if len(fields) == 5 and fields[2:] == ["*", "*", "*"] and fields[0].isdigit() and fields[1].isdigit():
+		return int(fields[1]), int(fields[0])
+	return None
+
+def normalize_update_time(cron):
+	"""
+	A cron as it is kept: single spaces, and a time of every day written the
+	one way the buttons write it. `00 04 * * *` typed by hand is 04:00, and
+	kept as it was typed it was a second 04:00 the buttons did not know about.
+	"""
+	cron = " ".join(cron.split())
+	daily = _time_of_day(cron)
+	return daily_update_time(*daily) if daily else cron
+
+def sort_update_times(times):
+	"""The times of day first, in the order of the clock, and then the crons as they were added."""
+	def order(cron):
+		daily = _time_of_day(cron)
+		return (0, *daily) if daily else (1,)
+	return sorted(times, key=order)
+
+def parse_update_time(raw):
+	"""
+	Reads a typed update time as the cron it is kept as, raising ValueError when
+	it is not one.
+
+	A time of day is what most people want, so 4, 4:00 and 04:30 mean every day
+	at that time. Anything else has to be a cron.
+	"""
+	text = " ".join(str(raw).split())
+	match = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", text)
+	if match:
+		hour, minute = int(match[1]), int(match[2] or 0)
+		if hour > 23 or minute > 59:
+			raise ValueError(f"not a time of day: {raw!r}")
+		return daily_update_time(hour, minute)
+	if not is_update_time(text):
+		raise ValueError(f"not an update time: {raw!r}")
+	return normalize_update_time(text)
+
+def describe_update_time(cron):
+	"""A daily time as 04:00, the way it was most likely typed; any other cron as it is."""
+	daily = _time_of_day(cron)
+	return f"{daily[0]:02d}:{daily[1]:02d}" if daily else cron
+
+# How many update times a single line names before it counts the rest.
+UPDATE_TIMES_IN_A_LINE = 3
+
+def describe_update_times(times):
+	"""
+	The times for a line that has to stay a line, a button of /settings or the
+	starting message: the first few, and how many more there are.
+	"""
+	named = ", ".join(describe_update_time(cron) for cron in times[:UPDATE_TIMES_IN_A_LINE])
+	more = len(times) - UPDATE_TIMES_IN_A_LINE
+	return f"{named} +{more}" if more > 0 else named
+
+def next_update_time(times, after):
+	"""The first moment after `after` that one of `times` comes round."""
+	return min(croniter(cron, after).get_next(datetime) for cron in times)
+
+def wait_for_next_update_check(since=None):
+	"""
+	Waits until the next update check is due, in short steps.
+
+	Due is once the configured interval has gone by or, at fixed times, once one
+	of them has come round since the wait began. Both are read again on every
+	step, so a change made from /settings, switching between the two included,
+	applies during the current wait rather than after it. The wait also ends
+	early when update checks are switched off.
+
+	Fixed times set during the wait count from when they were set, and so does
+	an interval chosen instead of them: from when the wait began, a time added
+	at 10:00 that had gone by at 08:00, or the hours spent waiting for one,
+	started a check there and then.
+
+	`since` is when the pass before this wait began, for the fixed times to
+	count from: one that came round while that pass was still running is due
+	as soon as it ends, rather than skipped until its next day.
+	"""
+	since = since or datetime.now()
 	waited = 0.0
-	logged_interval = None
+	logged = None
 	while True:
 		if not store.get("bot.check_updates"):
 			return
-		interval_hours = update_interval_hours()
-		target = max(interval_hours * 3600, UPDATE_CHECK_POLL_SECONDS)
-		if interval_hours != logged_interval:
-			debug(f"Waiting {interval_hours} hours for the next update check...")
-			logged_interval = interval_hours
-		if waited >= target:
-			return
-		step = min(UPDATE_CHECK_POLL_SECONDS, target - waited)
+		times = update_check_times()
+		if times:
+			if times != logged:
+				if logged is not None:
+					since = datetime.now()
+				debug(f"Waiting for the next update check at {', '.join(times)}...")
+				logged = times
+			if next_update_time(times, since) <= datetime.now():
+				return
+			step = UPDATE_CHECK_POLL_SECONDS
+		else:
+			interval_hours = update_interval_hours()
+			target = max(interval_hours * 3600, UPDATE_CHECK_POLL_SECONDS)
+			if interval_hours != logged:
+				if isinstance(logged, list):
+					waited = 0.0
+				debug(f"Waiting {interval_hours} hours for the next update check...")
+				logged = interval_hours
+			if waited >= target:
+				return
+			step = min(UPDATE_CHECK_POLL_SECONDS, target - waited)
 		time.sleep(step)
 		waited += step
 
@@ -2118,12 +2297,27 @@ class DockerUpdateMonitor:
 		self._failed = 0
 
 	def detectar_actualizaciones(self):
+		# Whether the checks are only now beginning: on start, or switched back
+		# on from /settings.
+		resuming = True
 		while True:
 			if not store.get("bot.check_updates"):
 				# The daemon runs even with checks disabled so that turning them
 				# back on from /settings takes effect without a restart.
 				time.sleep(UPDATE_CHECK_POLL_SECONDS)
+				resuming = True
 				continue
+
+			# At fixed times, checks that are only now beginning wait for their
+			# time too: checking on every start, or the moment they are switched
+			# back on, would update at whatever hour that happened to be, which
+			# is what choosing the times is for. Not on a fresh install, whose
+			# first pass only fills the cache.
+			if resuming:
+				resuming = False
+				if update_check_times() and store.update_check_done():
+					wait_for_next_update_check()
+					continue
 
 			# The first pass on this install fills the cache quietly: anything
 			# it finds is pre-existing rather than new, and announcing every
@@ -2134,6 +2328,7 @@ class DockerUpdateMonitor:
 			# hosts, sending the message, saving its state on a full disk—
 			# used to kill this thread with nothing said, and updates were
 			# never checked again until a restart.
+			began = datetime.now()
 			try:
 				cold_cache = not store.update_check_done()
 				if cold_cache:
@@ -2147,7 +2342,7 @@ class DockerUpdateMonitor:
 					store.mark_update_check_done()
 			except Exception as e:
 				error(f"Update check pass failed, retrying at the next interval: [{e}]")
-			wait_for_next_update_check()
+			wait_for_next_update_check(began)
 
 	def _check_fleet(self, cold_cache):
 		"""
@@ -2475,7 +2670,7 @@ def collect_telemetry_metrics():
 	"""
 	configured = host_registry.hosts(include_paused=True)
 	schemes = [str(entry.get("url", "")).split("://", 1)[0].lower() for entry in configured]
-	interval = update_interval_hours()
+	at_fixed_times = bool(update_check_times())
 	metrics = {
 		"hosts": len(configured),
 		"hosts_paused": sum(1 for entry in configured if entry.get("paused")),
@@ -2495,7 +2690,13 @@ def collect_telemetry_metrics():
 		"notification_channel": notification_channel() is not None,
 		"legacy_volume": store.uses_legacy_root(),
 	}
-	metrics["check_update_every_hours"] = interval
+	# Which of the two the checks go by, and the interval only when it is the
+	# interval: at fixed times it is a number kept from before that nothing
+	# uses, and sent it would count as somebody checking every so many hours.
+	# Never the times themselves.
+	metrics["check_update_mode"] = "times" if at_fixed_times else "interval"
+	if not at_fixed_times:
+		metrics["check_update_every_hours"] = update_interval_hours()
 
 	try:
 		listed = hosts_with_containers()
@@ -2608,6 +2809,14 @@ def _selected_prefix(is_selected):
 	"""Marks the option currently in force inside a picker."""
 	return "✅ " if is_selected else ""
 
+def _one_of_two_prefix(is_selected):
+	"""
+	Marks both options of a choice between two: the one in force and the one
+	that is not. With only two rows, a mark on one alone left it unclear that
+	the other did not apply as well.
+	"""
+	return "✅ " if is_selected else "❌ "
+
 def _format_interval(hours):
 	"""Shows 4.0 as 4 and leaves 0.5 alone, so the menu reads like a number."""
 	try:
@@ -2652,7 +2861,6 @@ def build_settings():
 	"""
 	locale_code = language().upper()
 	channel = notification_channel()
-	interval = _format_interval(update_interval_hours())
 
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(InlineKeyboardButton(
@@ -2664,8 +2872,8 @@ def build_settings():
 	markup.add(_toggle_button("extended_messages"))
 	markup.add(_toggle_button("multi_selection"))
 	markup.add(InlineKeyboardButton(
-		get_text("settings_row_updates_on", interval) if store.get("bot.check_updates")
-		else get_text("settings_row_updates_off"),
+		update_schedule_text("settings_row_updates_on", "settings_row_updates_at")
+		if store.get("bot.check_updates") else get_text("settings_row_updates_off"),
 		callback_data="settingsUpdates"))
 	markup.add(InlineKeyboardButton(get_text("settings_row_notifications"), callback_data="settingsNotifications"))
 	markup.add(InlineKeyboardButton(
@@ -2706,14 +2914,172 @@ def build_settings_updates():
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(_toggle_button("check_updates"))
 	markup.add(InlineKeyboardButton(
-		get_text("settings_row_interval", _format_interval(update_interval_hours())),
-		callback_data="settingsAskInterval"))
+		update_schedule_text("settings_row_when_every", "settings_row_when_at"),
+		callback_data="settingsUpdateWhen"))
 	markup.add(_toggle_button("check_update_stopped_containers"))
 	markup.add(InlineKeyboardButton(get_text("settings_row_containers"), callback_data="settingsContainers"))
 	_add_navigation(markup, "settings")
 
 	text = f'{get_text("settings_updates_title")}\n\n{get_text("settings_updates_help")}'
 	return text, markup
+
+def update_schedule_text(every_key, at_key):
+	"""
+	When the checks run, through whichever of the two texts fits: `every_key`
+	with the interval, or `at_key` with the fixed times.
+	"""
+	times = update_check_times()
+	if times:
+		return get_text(at_key, describe_update_times(times))
+	return get_text(every_key, _format_interval(update_interval_hours()))
+
+def build_settings_update_when():
+	"""
+	When the update check runs: every so many hours, or at fixed times.
+
+	One screen for both because they are one choice, and the mark says which is
+	in force. The times are listed only while they are: shown under the
+	interval, they read as something that also applies.
+
+	Each of the two buttons only chooses, and the one chosen has a single row
+	under it to change what it goes by: the interval, or the times. Asking for
+	the hours on choosing the interval meant typing the same number again just
+	to go back to it, and a button to remove each time made the two halves of
+	one choice look nothing alike. The times are said in the text instead.
+	"""
+	times = update_check_times()
+	markup = InlineKeyboardMarkup(row_width=1)
+	markup.add(InlineKeyboardButton(
+		f'{_one_of_two_prefix(not times)}{get_text("button_settings_update_every", _format_interval(update_interval_hours()))}',
+		callback_data="settingsUpdateEvery"))
+	if not times:
+		markup.add(InlineKeyboardButton(get_text("button_settings_update_interval_change"), callback_data="settingsUpdateIntervalPick"))
+	markup.add(InlineKeyboardButton(
+		f'{_one_of_two_prefix(bool(times))}{get_text("button_settings_update_at_times")}',
+		callback_data="settingsUpdateAtTimes"))
+	if times:
+		markup.add(InlineKeyboardButton(get_text("button_settings_update_times_change"), callback_data="settingsUpdateTimePick"))
+	_add_navigation(markup, "settingsUpdates")
+
+	text = f'{get_text("settings_when_title")}\n\n{get_text("settings_when_help")}'
+	if times:
+		text += f'\n\n{get_text("settings_when_times", _update_times_listed(times))}'
+		if store.get("bot.check_updates"):
+			text += f'\n{get_text("settings_when_next", day_and_time(next_update_time(times, datetime.now())))}'
+	return text, markup
+
+def _update_times_listed(times):
+	"""Every time, for the text of a screen: a cron has commas of its own, so they are not what separates them."""
+	return " · ".join(html.escape(describe_update_time(cron)) for cron in times)
+
+# The intervals offered as buttons, in hours. Any other is typed.
+UPDATE_INTERVAL_CHOICES = (1, 2, 4, 6, 12, 24)
+
+def build_settings_update_interval_pick():
+	"""
+	The usual intervals as buttons, with the one in force marked, and a button
+	to type any other: decimals, or a number that is not among them.
+	"""
+	current = update_interval_hours()
+	markup = InlineKeyboardMarkup(row_width=3)
+	markup.add(*[
+		InlineKeyboardButton(
+			f'{_selected_prefix(hours == current)}{get_text("button_settings_update_interval_value", hours)}',
+			callback_data=f"settingsUpdateIntervalSet|{hours}")
+		for hours in UPDATE_INTERVAL_CHOICES
+	])
+	markup.row(InlineKeyboardButton(get_text("button_settings_update_interval_type"), callback_data="settingsAskInterval"))
+	_add_navigation(markup, "settingsUpdateWhen")
+	return f'{get_text("settings_when_title")}\n\n{get_text("settings_pick_interval_help", _format_interval(current))}', markup
+
+def choose_update_interval(chat_id, message_id):
+	"""Switches the checks to every so many hours, the ones already set."""
+	store.set("bot.check_update_mode", "interval")
+	render_settings(chat_id, message_id, "update_when")
+
+def set_update_interval(chat_id, message_id, hours):
+	"""Sets the interval to one picked from the buttons, which is choosing it too."""
+	try:
+		hours = int(hours)
+	except (TypeError, ValueError):
+		hours = None
+	if hours not in UPDATE_INTERVAL_CHOICES:
+		warning(f"Ignored invalid update interval: {hours}")
+	else:
+		store.set("bot.check_update_every_hours", float(hours))
+		store.set("bot.check_update_mode", "interval")
+	render_settings(chat_id, message_id, "update_when")
+
+def build_settings_update_time_pick():
+	"""
+	The hours of the day as buttons, for the times most people want: one tap
+	adds an hour and another takes it away. Anything finer, a time with minutes
+	or a cron, is typed from the button below them, and has a button of its own
+	to take it away, since none of the hours stands for it.
+	"""
+	times = update_check_times()
+	markup = InlineKeyboardMarkup(row_width=4)
+	markup.add(*[
+		InlineKeyboardButton(
+			f'{_selected_prefix(daily_update_time(hour) in times)}{hour:02d}:00',
+			callback_data=f"settingsUpdateTimeToggle|{hour}")
+		for hour in range(24)
+	])
+	on_the_hour = {daily_update_time(hour) for hour in range(24)}
+	for cron in times:
+		if cron not in on_the_hour:
+			markup.row(InlineKeyboardButton(
+				get_text("button_settings_update_time_remove", describe_update_time(cron)),
+				callback_data=f"settingsUpdateTimeRemove|{cron}"))
+	markup.row(InlineKeyboardButton(get_text("button_settings_update_time_type"), callback_data="settingsUpdateTimeType"))
+	_add_navigation(markup, "settingsUpdateWhen")
+	return f'{get_text("settings_when_title")}\n\n{get_text("settings_pick_time_help")}', markup
+
+def ask_update_time(user_id):
+	"""Asks for a time to type, coming back to the times once it is answered."""
+	ask_text_input(user_id, "check_update_time", "settings_ask_update_time", back_to="update_time_pick")
+
+def choose_update_times(chat_id, message_id):
+	"""
+	Switches the checks to fixed times, the ones kept from an earlier time if
+	there are any. With none, it shows the hours to pick the first from, since
+	fixed times with nothing to go by is no choice.
+	"""
+	if not kept_update_times():
+		render_settings(chat_id, message_id, "update_time_pick")
+		return
+	store.set("bot.check_update_mode", "times")
+	render_settings(chat_id, message_id, "update_when")
+
+def toggle_update_hour(call_id, chat_id, message_id, hour):
+	"""
+	Adds an hour picked from the buttons, or takes it away if it was there.
+	With no room for another, an alert says so and nothing changes.
+	"""
+	try:
+		cron = daily_update_time(int(hour))
+	except (TypeError, ValueError):
+		cron = None
+	if not is_update_time(cron):
+		warning(f"Ignored invalid update hour: {hour}")
+		answer_callback_quietly(call_id)
+		return
+	if cron in update_check_times():
+		drop_update_time(cron)
+	elif not add_update_time(cron):
+		answer_callback_quietly(call_id, text=alert_text(get_text("settings_update_times_full", MAX_UPDATE_TIMES)), show_alert=True)
+		return
+	answer_callback_quietly(call_id)
+	render_settings(chat_id, message_id, "update_time_pick")
+
+def remove_update_time(chat_id, message_id, cron):
+	"""
+	Takes one time off the list, staying on the screen it was taken from. With
+	none left there is nothing to change there: back to the choice, which the
+	interval has taken.
+	"""
+	drop_update_time(cron)
+	render_settings(chat_id, message_id, "update_time_pick" if update_check_times() else "update_when")
 
 def _checks_off_warning():
 	"""What a per-container choice needs said while the checks are off."""
@@ -3271,6 +3637,12 @@ def build_settings_screen(screen):
 	"""Builds one of the settings screens by name."""
 	if screen == "updates":
 		return build_settings_updates()
+	if screen == "update_when":
+		return build_settings_update_when()
+	if screen == "update_time_pick":
+		return build_settings_update_time_pick()
+	if screen == "update_interval_pick":
+		return build_settings_update_interval_pick()
 	if screen == "hosts":
 		return build_settings_hosts()
 	if screen == "telemetry":
@@ -3438,6 +3810,23 @@ def apply_settings_text_value(field, raw):
 			send_message(message=get_text("settings_invalid_interval"))
 			return None
 		store.set("bot.check_update_every_hours", hours)
+		# Asked from the interval's own screen, so answering it is choosing it.
+		store.set("bot.check_update_mode", "interval")
+		return get_text("settings_updated")
+
+	if field == "check_update_time":
+		try:
+			cron = parse_update_time(raw)
+		except ValueError:
+			send_message(message=get_text("settings_invalid_update_time"))
+			return None
+		times = update_check_times()
+		if cron in times:
+			send_message(message=get_text("settings_update_time_repeated", html.escape(describe_update_time(cron))))
+			return None
+		if not add_update_time(cron):
+			send_message(message=get_text("settings_update_times_full", MAX_UPDATE_TIMES))
+			return None
 		return get_text("settings_updated")
 
 	if field == "host_add":
@@ -3593,8 +3982,7 @@ def build_starting_message():
 	# The one setting that belongs here: it is the only one that changes what
 	# the bot does on its own while nobody is looking.
 	if store.get("bot.check_updates"):
-		lines.append(get_text("starting_updates_on",
-								_format_interval(update_interval_hours())))
+		lines.append(update_schedule_text("starting_updates_on", "starting_updates_at"))
 	else:
 		lines.append(get_text("starting_updates_off"))
 	lines.append(get_text("channel"))
@@ -6082,8 +6470,10 @@ def info_markup(ref, has_update, can_start, updates, notifications=None):
 		markup.add(InlineKeyboardButton(
 			get_text("button_info_notifications", "🏷️" if label else "🤖", get_text(NOTIFICATION_LEVEL_BUTTONS[level])),
 			callback_data=f"infoSetNotifications|{notification_level_code(following)}|{ref}"))
-	markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
-	return markup
+	# Back to the list it was picked from. With only a way to close there was
+	# none, and opened from /start it was given the Back of /start, which goes
+	# past the list: looking at the next container meant starting over.
+	return _add_navigation(markup, "infoBack")
 
 def live_info(ref, found=None):
 	"""
@@ -7160,23 +7550,40 @@ def send_prune_menu():
 		send_prune_types(host_registry.local_host_id())
 		return
 
+	send_message(message=host_question("prune"), reply_markup=prune_hosts_keyboard())
+
+
+def prune_hosts_keyboard():
+	"""One button per host, for /prune to ask which."""
 	markup = InlineKeyboardMarkup(row_width=1)
 	for entry in host_registry.hosts():
 		markup.add(InlineKeyboardButton(
 			f'🖥️ {entry.get("alias", entry["id"])}',
 			callback_data=f'pruneHost|{entry["id"]}'))
 	markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
-	send_message(message=host_question("prune"), reply_markup=markup)
+	return markup
+
+
+def render_prune_hosts(chat_id, message_id):
+	"""Back from one host's object types to the choice of host."""
+	edit_message_text(host_question("prune"), chat_id, message_id, reply_markup=prune_hosts_keyboard())
 
 
 def prune_types_keyboard(host_id):
-	"""The object-type keyboard for one host."""
+	"""
+	The object-type keyboard for one host, with the way back to the choice of
+	host when there was one: picking the wrong machine meant closing and
+	starting /prune again.
+	"""
 	markup = InlineKeyboardMarkup(row_width=button_columns())
 	markup.add(*[
 		InlineKeyboardButton(get_text(label), callback_data=f"prune|confirmPrune{kind}|{host_id}")
 		for kind, label in PRUNE_TYPES
 	])
-	markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
+	if host_registry.is_single_host():
+		markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
+	else:
+		_add_navigation(markup, "pruneHosts")
 	return markup
 
 
@@ -8402,9 +8809,11 @@ def show_container_ports(host_id=None):
 		InlineKeyboardButton(get_text("ports_button_generate"), callback_data=f"generatePort|{host_id}"),
 		InlineKeyboardButton(get_text("ports_button_check"), callback_data=f"checkPort|{host_id}")
 	)
-	markup.add(
-		InlineKeyboardButton(get_text("button_close"), callback_data="cerrar")
-	)
+	# With the way back to the choice of host when there was one, as /prune.
+	if host_registry.is_single_host():
+		markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
+	else:
+		_add_navigation(markup, "portsHosts")
 
 	if not container_blocks:
 		send_message(message=get_text("ports_no_containers"), reply_markup=markup)
