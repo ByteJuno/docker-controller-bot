@@ -30,7 +30,7 @@ def monitor(state=None):
 	result._schedule = clock.schedule
 	result._test_clock = clock
 	messages = []
-	result._announce = lambda text, detail=None: messages.append((text, detail))
+	result._announce = lambda text, detail=None, **kw: messages.append((text, detail))
 	result._last_logs = lambda container_id: None
 	result._inspect = lambda container_id: SimpleNamespace(attrs={'State': state}) if state is not None else None
 	return result, messages
