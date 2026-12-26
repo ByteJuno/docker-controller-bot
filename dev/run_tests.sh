@@ -40,7 +40,7 @@ real() {
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 	RUNNER=$(docker create --privileged -e DOCKER_TLS_CERTDIR= \
-		-v "$ROOT":/app:ro -w /app -e PYTHONDONTWRITEBYTECODE=1 "docker:$tag")
+		-v "$ROOT":/app:ro -w /app -e PYTHONDONTWRITEBYTECODE=1 -e DCB_THROWAWAY_DOCKER=1 "docker:$tag")
 	# Keep the ID before starting so startup failures are cleaned up too.
 	docker start "$RUNNER" >/dev/null
 	tries=0
