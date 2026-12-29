@@ -58,7 +58,6 @@ def first_callback_handler(data):
 
 def test_plugin_commands_win_over_the_core():
 	assert first_message_handler(message("/status")).__module__ == "homelab.n8n_status"
-	assert first_message_handler(message("/relay")).__module__ == "homelab.n8n_status"
 	# /quota moved to the separate usage bot: the core must not see it as a plugin command.
 	assert first_message_handler(message("/quota")).__module__ == "core"
 	# The core still answers its own commands and the catch-all stays last.
@@ -75,7 +74,7 @@ def test_command_menu_lists_the_plugins_first():
 	import telebot
 	merged = homelab_plugins.merge_commands([telebot.types.BotCommand("/start", "x"),
 											telebot.types.BotCommand("/status", "duplicate")])
-	assert [c.command for c in merged] == ["/status", "/relay", "/start"]
+	assert [c.command for c in merged] == ["/status", "/start"]
 	assert getattr(bot.set_my_commands, "__name__", "") == "<lambda>"
 
 
@@ -657,37 +656,6 @@ def test_host_probe_timeout_is_raised_for_cross_border_ssh():
 	assert host_registry.PROBE_TIMEOUT_SECONDS == 15
 	assert host_registry.status_snapshot.__defaults__ == (15, None)
 	assert host_registry.reachable_hosts.__defaults__ == (15,)
-
-
-def test_relay_command_forwards_cmd_and_updates_progress_message():
-	from homelab import n8n_status
-	assert n8n_status._relay_cmd("/relay") == "relay"
-	assert n8n_status._relay_cmd("/relay fp") == "relay_fp"
-	assert n8n_status._relay_cmd("/relay@bot fingerprint") == "relay_fp"
-	sent = []
-	edited = []
-	posted = []
-
-	class FakeMsg:
-		def __init__(self, mid):
-			self.message_id = mid
-
-	orig_send = bot.send_message
-	orig_edit = bot.edit_message_text
-	orig_post = n8n_status._post_status_api
-	bot.send_message = lambda cid, text, **kw: (sent.append((cid, text)), FakeMsg(77))[1]
-	bot.edit_message_text = lambda text, cid, mid, **kw: edited.append((cid, mid, text))
-	n8n_status._post_status_api = lambda payload, timeout: (posted.append((payload, timeout)), "🔌 公益站表现 OK")[1]
-	try:
-		handler = first_message_handler(message("/relay"))
-		handler(message("/relay"))
-		assert posted == [({"cmd": "relay"}, 75)]
-		assert len(sent) == 1 and "正在实时检测" in sent[0][1]
-		assert edited == [(4405089, 77, "🔌 公益站表现 OK")]
-	finally:
-		bot.send_message = orig_send
-		bot.edit_message_text = orig_edit
-		n8n_status._post_status_api = orig_post
 
 
 if __name__ == "__main__":
