@@ -28,6 +28,7 @@ def tune_host_probes():
 
 COMMANDS = [
 	telebot.types.BotCommand("/status", "查询 Home Lab 三台主机实时状态"),
+	telebot.types.BotCommand("/relay", "查询公益站与模型通道实时表现"),
 ]
 
 
