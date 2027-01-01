@@ -40,17 +40,21 @@ def event(action, **attrs):
 	return {'Type': 'container', 'Action': action, 'Actor': {'ID': 'a'*64, 'Attributes': dict(attrs, name='app')}}
 
 
+def shown(m, name='app'):
+	return m._named(name, 'a'*64)
+
+
 def test_oom_state_recovers_a_missing_oom_event():
 	m, messages = monitor({'OOMKilled': True, 'Running': False, 'ExitCode': 137})
 	m._handle_event(event('die', exitCode='137'))
-	assert messages == [(core.get_text('container_oom', 'app'), None)], messages
+	assert messages == [(core.get_text('container_oom', shown(m)), None)], messages
 
 
 def test_late_oom_event_does_not_send_a_second_notification():
 	m, messages = monitor({'OOMKilled': True, 'Running': False, 'ExitCode': 137})
 	m._handle_event(event('die', exitCode='137'))
 	m._handle_event(event('oom'))
-	assert messages == [(core.get_text('container_oom', 'app'), None)], messages
+	assert messages == [(core.get_text('container_oom', shown(m)), None)], messages
 
 
 def test_plain_sigkill_is_not_reported_as_oom():
@@ -58,7 +62,7 @@ def test_plain_sigkill_is_not_reported_as_oom():
 	m._handle_event(event('die', exitCode='137'))
 	assert messages == [], 'a negative inspect must still wait for a late OOM'
 	m._test_clock.expire()
-	assert messages == [(core.get_text('container_failed', 'app', '137 (SIGKILL)'), None)], messages
+	assert messages == [(core.get_text('container_failed', shown(m), '137 (SIGKILL)'), None)], messages
 
 
 def test_requested_stop_takes_precedence_over_inspect_fallback():
@@ -66,7 +70,7 @@ def test_requested_stop_takes_precedence_over_inspect_fallback():
 	m._handle_event(event('kill', signal='9'))
 	m._inspect = lambda _: (_ for _ in ()).throw(AssertionError('explicit stop must not inspect'))
 	m._handle_event(event('die', exitCode='137'))
-	assert messages == [(core.get_text('stopped_container', 'app'), None)], messages
+	assert messages == [(core.get_text('stopped_container', shown(m)), None)], messages
 
 
 def test_inspect_unavailable_keeps_generic_exit_reason():
@@ -74,7 +78,7 @@ def test_inspect_unavailable_keeps_generic_exit_reason():
 	m._handle_event(event('die', exitCode='137'))
 	assert messages == [], 'a negative inspect must still wait for a late OOM'
 	m._test_clock.expire()
-	assert messages == [(core.get_text('container_failed', 'app', '137 (SIGKILL)'), None)], messages
+	assert messages == [(core.get_text('container_failed', shown(m), '137 (SIGKILL)'), None)], messages
 
 
 def test_running_new_instance_is_not_attributed_to_previous_oom():
@@ -82,14 +86,14 @@ def test_running_new_instance_is_not_attributed_to_previous_oom():
 	m._handle_event(event('die', exitCode='137'))
 	assert messages == [], 'a negative inspect must still wait for a late OOM'
 	m._test_clock.expire()
-	assert messages == [(core.get_text('container_failed', 'app', '137 (SIGKILL)'), None)], messages
+	assert messages == [(core.get_text('container_failed', shown(m), '137 (SIGKILL)'), None)], messages
 
 
 def test_non_sigkill_exit_never_fetches_oom_state():
 	m, messages = monitor()
 	m._inspect = lambda _: (_ for _ in ()).throw(AssertionError('unnecessary inspect'))
 	m._handle_event(event('die', exitCode='3'))
-	assert messages == [(core.get_text('container_failed', 'app', '3'), None)], messages
+	assert messages == [(core.get_text('container_failed', shown(m), '3'), None)], messages
 
 
 def test_oom_flag_without_matching_exit_code_is_not_enough():
@@ -97,7 +101,7 @@ def test_oom_flag_without_matching_exit_code_is_not_enough():
 	m._handle_event(event('die', exitCode='137'))
 	assert messages == [], 'a negative inspect must still wait for a late OOM'
 	m._test_clock.expire()
-	assert messages == [(core.get_text('container_failed', 'app', '137 (SIGKILL)'), None)], messages
+	assert messages == [(core.get_text('container_failed', shown(m), '137 (SIGKILL)'), None)], messages
 
 
 def test_inspect_oom_late_event_does_not_poison_the_next_run():
@@ -107,9 +111,9 @@ def test_inspect_oom_late_event_does_not_poison_the_next_run():
 	m._handle_event(event('start'))
 	m._handle_event(event('die', exitCode='0'))
 	m._test_clock.expire()
-	assert messages == [(core.get_text('container_oom', 'app'), None),
-		(core.get_text('started_container', 'app'), None),
-		(core.get_text('container_finished', 'app'), None)], messages
+	assert messages == [(core.get_text('container_oom', shown(m)), None),
+		(core.get_text('started_container', shown(m)), None),
+		(core.get_text('container_finished', shown(m)), None)], messages
 	assert m._oom == {}, m._oom
 
 
@@ -123,9 +127,9 @@ def test_late_oom_after_restart_does_not_mislabel_the_next_exit():
 	m._handle_event(event('oom'))
 	m._inspect = lambda _: (_ for _ in ()).throw(AssertionError('exit 1 must not inspect'))
 	m._handle_event(event('die', exitCode='1'))
-	assert messages == [(core.get_text('container_oom', 'app'), None),
-		(core.get_text('started_container', 'app'), None),
-		(core.get_text('container_failed', 'app', core.describe_exit_code('1')), None)], messages
+	assert messages == [(core.get_text('container_oom', shown(m)), None),
+		(core.get_text('started_container', shown(m)), None),
+		(core.get_text('container_failed', shown(m), core.describe_exit_code('1')), None)], messages
 	assert m._oom == {}, m._oom
 
 

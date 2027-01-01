@@ -20,7 +20,7 @@
 
 > Lleva el control de tus contenedores Docker desde un único lugar: tu Telegram.
 
-![Docker-Controller-Bot](https://github.com/dgongut/pictures/blob/main/Docker-Controller-Bot/mockup.png)
+![Docker-Controller-Bot](assets/cover-es.png)
 
 <!-- dockerhub:skip -->
 ¿Lo buscas en [![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/docker-controller-bot)?
@@ -116,6 +116,21 @@ volumes:
 
 ## ✨ ¿Qué puede hacer?
 
+<!-- dockerhub:skip -->
+<table>
+  <tr>
+    <th width="33%">🔍 <code>/info</code></th>
+    <th width="33%">⬆️ Actualizaciones</th>
+    <th width="33%">🖥️ Varios servidores</th>
+  </tr>
+  <tr>
+    <td><img src="assets/info-es.png" alt="Ficha de un contenedor, con sus botones"></td>
+    <td><img src="assets/updates-es.png" alt="Lista de actualizaciones y su resultado"></td>
+    <td><img src="assets/hosts-es.png" alt="Menú principal y lista de hosts"></td>
+  </tr>
+</table>
+<!-- /dockerhub:skip -->
+
 - 📦 **Contenedores:** listar, arrancar, parar, reiniciar y eliminar. Con selección múltiple en `/run`, `/stop` y `/restart`.
 - 🧩 **Compose:** detecta tus proyectos y los agrupa (proyecto → contenedores).
 - 📊 **Diagnóstico:** logs en el chat o como fichero, `exec` dentro del contenedor, puertos e info detallada.
@@ -164,12 +179,12 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 | Comando | Descripción |
 |---|---|
 | `/start` | Menú principal con botones, agrupados por tipo de acción |
-| `/list` | Listado completo de contenedores, agrupados por host si tienes varios |
+| `/list` | Listado completo de contenedores, agrupados por host si tienes varios. Toca el nombre de uno, o el de un proyecto, para abrir su información |
 | `/run` `/stop` `/restart` | Arranca / detiene / reinicia un contenedor o un proyecto Compose entero |
 | `/delete` | Elimina un contenedor o un proyecto Compose entero |
 | `/exec` | Ejecuta un comando dentro de un contenedor |
 | `/logs` `/logfile` | Logs en mensaje o como fichero |
-| `/checkupdate` | Comprueba si un contenedor, o un proyecto Compose entero, tiene actualización |
+| `/checkupdate` | Comprueba si un contenedor, un proyecto Compose entero o todos tienen actualización |
 | `/updateall` | Actualiza todos los contenedores, de todos los hosts a la vez. Si no hay nada pendiente te dice cuándo se comprobó y te deja comprobarlo en ese momento |
 | `/changetag` | Cambia el tag de la imagen (rollback o salto de versión). Primero salen los de la misma variante que el que usas |
 | `/compose` | Extrae el `docker-compose` de un contenedor o proyecto |
@@ -177,21 +192,29 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 | `/ports` | Lista puertos usados, comprueba uno concreto o genera uno libre |
 | `/prune` | Limpia contenedores, imágenes, redes, volúmenes anónimos o caché de build que no se usan. Antes de confirmar te dice qué va a borrar |
 | `/mute <minutos>` | Silencia las notificaciones durante X minutos. Sin minutos, eliges cuánto con botones |
-| `/schedule` | Menú para crear, editar y borrar tareas programadas |
+| `/schedule` | Tus tareas programadas, cada una con sus botones para editarla, ejecutarla en ese momento, desactivarla o borrarla |
 | `/settings` | Ajustes del bot: idioma, columnas, comprobación de actualizaciones, canal de notificaciones y **hosts de Docker** |
 | `/version` `/donate` `/donors` | Versión actual / donar / lista de donantes |
 
 <details>
 <summary>🧩 Mis contenedores son de <code>docker compose</code>, ¿cómo se ven?</summary>
 
+<!-- dockerhub:skip -->
+![Menú de /stop con los proyectos, y uno abierto](assets/compose-es.png)
+<!-- /dockerhub:skip -->
+
 Si tus contenedores fueron creados con `docker compose`, el bot los reconoce automáticamente como un **proyecto** y los presenta agrupados.
 
-En comandos como `/run`, `/stop`, `/restart`, `/delete`, `/info` o `/compose` verás primero la lista de proyectos y, al pulsar uno, sus contenedores. En `/run` y `/stop` solo se ofrecen los servicios sobre los que la acción tiene sentido (parados y arrancados respectivamente), igual que ya indicaba el contador del botón del proyecto. Las acciones de inicio, parada, reinicio y borrado se pueden aplicar al **proyecto entero** o a un contenedor individual.
+En comandos como `/run`, `/stop`, `/restart`, `/delete`, `/info` o `/compose` verás la lista de proyectos; despliega uno para ver sus contenedores. En `/run` y `/stop` solo se ofrecen los servicios sobre los que la acción tiene sentido (parados y arrancados respectivamente), que son los que cuenta el número junto al proyecto. Las acciones de inicio, parada, reinicio y borrado se pueden aplicar al **proyecto entero** o a un contenedor individual.
 
 </details>
 
 <details>
 <summary>⏰ Automatizar tareas con <code>/schedule</code></summary>
+
+<!-- dockerhub:skip -->
+![Una tarea programada, y elegir cuándo se ejecuta otra](assets/schedule-es.png)
+<!-- /dockerhub:skip -->
 
 Desde `/schedule` puedes crear tareas que se ejecuten solas.
 
@@ -217,6 +240,7 @@ docker exec docker-controller-bot dcb-mute 0    # quita el silencio
 - Espera a que el bot lo aplique, un par de segundos, y sale con un código distinto de 0 si no lo ha hecho.
 - Manda el último cambio, venga del script o de `/mute`, sea más largo o más corto.
 - Tiene el mismo límite que `/mute`.
+- Al terminar el silencio, este o el de `/mute`, el bot te cuenta lo que solo avisa una vez y sigue pendiente: actualizaciones encontradas, contenedores que fallan su healthcheck o están en un bucle de reinicios, tareas que se han quedado sin su contenedor. Los arranques y las paradas de ese rato no.
 - Si lo que quieres es que no avisen los contenedores que para tu copia de seguridad, sin callar todo lo demás, ponles «⚠️ Solo problemas»: ver *«De qué avisa cada contenedor»*.
 - Como en la 4.x, también vale escribir a mano en `.muted_until`, dentro del volumen de datos (`/app/config`, o `/app/schedule` si tu instalación aún usa el de la 4.x), el segundo epoch en que termina el silencio, o `0` para quitarlo: `sh -c 'echo $(( $(date +%s) + 3600 )) > /app/config/.muted_until'`. El bot lo aplica redondeado al minuto hacia arriba y lo borra, también si lo encuentra al arrancar.
 
@@ -499,6 +523,10 @@ En `settings.json` solo va la URL y, para TLS, las rutas de los certificados. Ni
 <details>
 <summary>🔄 Contenedores que se actualizan solos o que no se comprueban</summary>
 
+<!-- dockerhub:skip -->
+![Actualizaciones y avisos por contenedor, en /settings](assets/per-container-es.png)
+<!-- /dockerhub:skip -->
+
 Por defecto, cuando hay una versión nueva el bot te avisa. Para cada contenedor puedes elegir otra cosa:
 
 - **🔄 Actualizar solo:** se actualiza sin preguntar en cuanto la comprobación encuentra una versión nueva. Todos los de una misma comprobación van juntos, en un único mensaje de resumen, como si los hubieras marcado tú en `/updateall`.
@@ -517,6 +545,10 @@ También sirven las labels de siempre, `DCB-Auto-Update` y `DCB-Ignore-Check-Upd
 
 <details>
 <summary>🔔 De qué avisa cada contenedor</summary>
+
+<!-- dockerhub:skip -->
+![Actualizaciones y avisos por contenedor, en /settings](assets/per-container-es.png)
+<!-- /dockerhub:skip -->
 
 Por defecto el bot avisa de todo lo que le pasa a un contenedor: cuando arranca, cuando se para, cuando falla. Para cada uno puedes elegir menos:
 
@@ -635,9 +667,9 @@ services:
 <details>
 <summary>🧩 He creado mis contenedores con docker-compose y aparecen agrupados, ¿puedo gestionar uno solo?</summary>
 
-Sí. Cuando entras en un proyecto verás cada contenedor por separado con su estado y podrás actuar sobre él individualmente, igual que sobre los contenedores standalone.
+Sí. Al desplegar un proyecto verás cada contenedor por separado con su estado y podrás actuar sobre él individualmente, igual que sobre los contenedores standalone.
 
-Las acciones globales (arrancar, parar, reiniciar o eliminar el proyecto entero) están disponibles como un botón adicional dentro del menú del proyecto.
+Las acciones globales (arrancar, parar, reiniciar o eliminar el proyecto entero) están disponibles como un botón más, debajo de sus contenedores.
 </details>
 
 <details>
@@ -825,8 +857,7 @@ docker-controller-bot/
     ├── docker-compose.yaml
     ├── dev
     │   ├── Dockerfile_local
-    │   ├── Dockerfile_debug
-    │   ├── docker-compose.debug.yaml
+    │   ├── readme_images.sh           # vuelve a dibujar las imágenes de este README
     │   └── bench_events.py            # lo que cuesta el monitor de eventos, contra un Docker real
     ├── src
     │   ├── docker-controller-bot.py   # punto de entrada: importa y arranca
@@ -867,10 +898,14 @@ docker-controller-bot/
         └── ...
 ```
 
-Para levantarlo habría que ejecutar en esa ruta: `docker compose -f dev/docker-compose.debug.yaml up  -d --build --force-recreate`
-Para detenerlo y eliminarlo: `docker compose down --rmi`
+Para levantarlo, en esa ruta:
 
-Para probar nuevos cambios bastaría con guardar. Los cambios se refrescan en caliente.
+```bash
+docker build -t docker-controller-bot:local -f dev/Dockerfile_local .
+docker run --rm --name docker-controller-bot-local --env-file .env -v /var/run/docker.sock:/var/run/docker.sock -v ./src:/app -v ./config:/app/config docker-controller-bot:local
+```
+
+Para probar nuevos cambios basta con guardar: el bot se reinicia solo. Para detenerlo y eliminarlo, `Ctrl+C`.
 
 ### Los tests
 
@@ -881,36 +916,6 @@ python3 tests/run_all.py
 No necesitan Docker: el SDK va sustituido y los ajustes se escriben en un directorio temporal, así que se pueden lanzar en cualquier sitio. Pasan un rato comprobando cosas que solo se ven en tiempo de ejecución —nombres que un módulo no define, claves de idioma que nada renderiza, botones que llevarían un id sin su host, marcado que se ha ido de un idioma— así que si tocas código, lánzalos antes de proponer el cambio.
 
 Se puede filtrar por módulo: `python3 tests/run_all.py test_hosts`.
-
-### Depuración con VS Code
-
-Abre la carpeta del repositorio en [Visual Studio Code](https://code.visualstudio.com/) necesitaras las siguientes extensiones instaladas en VS Code:
-
-- [Docker](https://marketplace.visualstudio.com/items?itemName=ms-azuretools.vscode-docker)
-- [Python](https://marketplace.visualstudio.com/items?itemName=ms-python.python)
-
-#### Instalación de las extensiones
-
-1. Abre VS Code.
-2. Ve a la extensión de la barra lateral y busca "Docker" y "Python".
-3. Instala ambas extensiones desde el Marketplace.
-
-#### Establecer Puntos de Parada (Breakpoints)
-
-1. Abre el archivo de código que deseas depurar.
-2. Haz clic en el margen izquierdo junto a la línea de código donde quieras establecer un punto de parada. Aparecerá un punto rojo indicando el `breakpoint`.
-
-#### Iniciar la Depuración
-
-1. Ve al menú `Run` y selecciona `Start Debugging` o presiona `F5`.
-2. VS Code arrancará el `docker-compose.debug.yaml` y comenzará la depuración.
-3. La ventana de depuración se abrirá en la parte inferior, mostrando las variables, la pila de llamadas y la consola de depuración.
-
-![Depuracion](assets/debug.gif)
-
-#### Conclusión de la Depuración
-
-- Para detener la sesión de depuración, ve a `Run > Stop Debugging` o presiona `Shift+F5`
 
 </details>
 <!-- /dockerhub:skip -->

@@ -63,6 +63,7 @@ def inspect_of(listed):
 	return {
 		"Id": listed["Id"],
 		"Name": listed["Names"][0],
+		"Created": "2023-11-14T22:13:20.5Z",
 		"Image": listed["ImageID"],
 		"State": state,
 		"Config": {"Image": listed["_image"], "Labels": dict(listed["Labels"]), "Healthcheck": {"Test": ["CMD", "true"]} if health else None},
@@ -133,6 +134,9 @@ class FakeClient:
 	def __init__(self, daemon):
 		self.api = daemon
 		self.containers = ContainerCollection(client=self)
+
+	def info(self):
+		return {"Architecture": "aarch64"}
 
 
 def fourteen(moved=0):
@@ -229,6 +233,62 @@ def test_only_a_container_whose_tag_moved_on_is_inspected():
 		assert by_name[name].attrs["Config"]["Image"] == "nginx:1.27"
 		assert "PortBindings" in by_name[name].attrs["HostConfig"]
 	assert by_name["c03"].listed is True
+
+
+class SlowToList(FakeDaemon):
+	"""Docker 23 to 27: it answers a stop as soon as the process is gone, and its list goes on saying "running" for a moment."""
+
+	def __init__(self, entries, **kw):
+		super().__init__(entries, **kw)
+		self.stopped = set()
+		self.stop = lambda container_id, **kw: self.stopped.add(container_id)
+
+	def inspect_container(self, container_id):
+		found = super().inspect_container(container_id)
+		if found["Id"] in self.stopped:
+			found["State"] = {"Status": "exited", "Running": False}
+		return found
+
+
+def test_a_container_just_stopped_is_not_listed_as_running():
+	"""
+	Painted again right after stopping something, the menu of /stop found it
+	running and went on offering it, with a check: every time on Docker 23 to 27.
+	"""
+	import docker_update
+	daemon = SlowToList(fourteen())
+	client = FakeClient(daemon)
+	states = lambda **kw: {c.name: c.status for c in container_listing.list_containers(client, **kw)}
+	first, second = container_listing.list_containers(client, all=True)[:2]
+	original = container_listing.STOP_SETTLES_SECONDS
+	try:
+		docker_update.stop_container(first)
+		daemon.calls.clear()
+		listed = states(all=True)
+		assert listed["c01"] == "exited" and listed["c02"] == "running" and len(listed) == 14, listed
+		# Only that one is asked about, and only while the list may be behind.
+		assert daemon.inspects() == [("inspect", first.id)], daemon.calls
+		running = states(filters={"status": ["running", "restarting"]})
+		assert "c01" not in running and len(running) == 9, running
+
+		# Started again since: it is up, whatever was done to it before.
+		daemon.stopped.clear()
+		assert states(all=True)["c01"] == "running"
+
+		# Once the list has it stopped there is nothing to ask.
+		daemon.entries[0]["State"] = "exited"
+		daemon.calls.clear()
+		assert states(all=True)["c01"] == "exited" and not daemon.inspects(), daemon.calls
+		daemon.entries[0]["State"] = "running"
+
+		container_listing.STOP_SETTLES_SECONDS = -1
+		daemon.calls.clear()
+		assert states(all=True)["c01"] == "running" and not daemon.inspects(), daemon.calls
+		docker_update.stop_container(second)
+		assert first.id not in container_listing._stopped_at, "lo de hace rato no se guarda"
+	finally:
+		container_listing.STOP_SETTLES_SECONDS = original
+		container_listing._stopped_at.clear()
 
 
 def test_the_moved_tag_is_told_apart_from_a_reference():
@@ -362,24 +422,18 @@ def test_container_named_matches_exactly_from_the_list():
 	assert not daemon.inspects()
 
 
-def test_the_update_emoji_of_a_service_is_one_request():
+def test_checking_for_updates_lists_a_host_with_one_request():
+	"""Whether each has one waiting is in the list already: asked by name, a project of ten over ssh:// was ten more trips."""
 	dcb, _store, _root = harness.load_bot()
-	daemon = FakeDaemon([entry(1, "plex"), entry(2, "sonarr", moved=True)])
-	original = dcb.manager
-	dcb.manager = lambda host_id=None: dcb.DockerManager("h_local", client=FakeClient(daemon))
+	labels = {"com.docker.compose.project": "media"}
+	daemon = FakeDaemon([entry(1, "plex", labels=labels), entry(2, "sonarr", labels=labels), entry(3, "web")])
 	dcb.save_container_update_status("nginx:1.27", "sonarr", True, "h_local")
 	try:
-		assert dcb.get_update_emoji("plex", "h_local") == "✅"
-		assert daemon.calls == [("list", True, {"name": "plex"})], daemon.calls
-		daemon.calls.clear()
-		# Pending, and its tag moved on: the list plus the one inspect that says the image.
-		assert dcb.get_update_emoji("sonarr", "h_local") == "⬆️"
-		assert daemon.calls == [("list", True, {"name": "sonarr"}), ("inspect", "02" * 32)], daemon.calls
-		daemon.calls.clear()
-		assert dcb.get_update_emoji("radarr", "h_local") == "✅"
-		assert not daemon.inspects()
+		containers = container_listing.list_containers(FakeClient(daemon), all=True)
+		text, markup, _listed = dcb.picker_screen(containers, "CheckUpdate", host_id="h_local")
+		assert harness.keyboard_labels(dcb.buttons.plain_markup(text, markup))[:2] == ["media · 🟢 plex", "media · ⬆️ sonarr"], text
+		assert daemon.calls == [("list", True, None)], daemon.calls
 	finally:
-		dcb.manager = original
 		_store.forget_update_status("h_local", "sonarr")
 
 
@@ -390,7 +444,7 @@ def test_compose_projects_come_from_one_request():
 	projects = owner.get_compose_projects()
 	assert daemon.calls == [("list", True, None)], daemon.calls
 	assert list(projects) == ["media"]
-	assert projects["media"].get_service_names() == ["svc3", "svc4", "svc5", "svc6"]
+	assert sorted(c.name for c in projects["media"].containers) == ["c03", "c04", "c05", "c06"]
 	daemon.calls.clear()
 	info = owner.get_project_info("media")
 	assert daemon.calls == [("list", True, {"label": "com.docker.compose.project=media"})], daemon.calls

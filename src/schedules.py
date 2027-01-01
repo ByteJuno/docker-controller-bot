@@ -218,6 +218,21 @@ def record_run(task_id, outcome, reason=None, *args):
 		store.state_set("schedule_runs", runs)
 
 
+def close_interrupted_runs():
+	"""
+	Notes as cut short the commands and prunes that were running when the bot
+	stopped: nobody is waiting for their end any more, and until its next run
+	the task read as still running.
+	"""
+	with _runs_lock:
+		runs = dict(store.state_get("schedule_runs") or {})
+		cut = [task_id for task_id, run in runs.items() if isinstance(run, dict) and run.get("outcome") == "running"]
+		for task_id in cut:
+			runs[task_id] = {**runs[task_id], "outcome": "failed", "reason": "schedule_reason_interrupted", "args": []}
+		if cut:
+			store.state_set("schedule_runs", runs)
+
+
 def forget_run(task_id):
 	with _runs_lock:
 		runs = dict(store.state_get("schedule_runs") or {})
@@ -233,6 +248,12 @@ def record_exec(task_id, result):
 		record_run(task_id, "ok")
 	else:
 		record_run(task_id, "failed", "schedule_reason_exit_code", result[1])
+
+
+def last_run_at(task):
+	"""The epoch second a task last ran at, or 0."""
+	at = ((store.state_get("schedule_runs") or {}).get(str(task["id"])) or {}).get("at")
+	return at if isinstance(at, (int, float)) else 0
 
 
 def last_run_text(task):
@@ -264,7 +285,13 @@ def state_rows(task):
 	return rows
 
 
-def task_rows(task, skip=()):
+def container_text(task):
+	"""The container of a stored task, opening its /info: looked for by its name when it is tapped, which is all a task keeps."""
+	return (field_text("container", task) if host_missing(task)
+			else buttons.link(task["container"], f"schedContainer|{task['id']}"))
+
+
+def task_rows(task, skip=(), brief=False, opens=False):
 	"""
 	A row of a table per field the task has, in the order they are asked.
 
@@ -272,14 +299,19 @@ def task_rows(task, skip=()):
 	draw it each their own way, and a change reached one of them and not the
 	others. A half-made task draws what it has so far. The host is left out
 	with a single host, where it says nothing, unless it no longer exists.
+	`brief` is for where there are more tasks: only the start of a long command.
+	`opens` is for a task already stored, whose container can be opened: in a
+	question, tapping it would leave it half answered.
 	"""
+	if brief and len(task.get("command") or "") > core.EXEC_COMMAND_SHOWN:
+		task = dict(task, command=task["command"][:core.EXEC_COMMAND_SHOWN] + "…")
 	rows = []
 	for field in fields_in_order(task.get("action")):
 		if field in skip or task.get(field) is None:
 			continue
 		if field == "host" and not host_worth_showing(task):
 			continue
-		rows.append((get_text(f"schedule_label_{field}"), field_text(field, task)))
+		rows.append((get_text(f"schedule_label_{field}"), container_text(task) if opens and field == "container" else field_text(field, task)))
 	return rows
 
 
@@ -304,28 +336,22 @@ def button(text_key, data, style=None):
 	return InlineKeyboardButton(get_text(text_key), callback_data=data, style=style)
 
 
-def add_page(markup, buttons, page, page_data, row_width=1):
+def add_page(markup, shown, page, page_data, row_width=1):
 	"""
-	Adds one page of `buttons` to `markup`, and the arrows to the others.
+	Adds one page of the buttons `shown` to `markup`, and the arrows to the others.
 
 	Telegram refuses a keyboard of more than a hundred buttons, and with it
-	the whole message: a list too long for one page was the only way into the
-	tasks, or the only way to pick a container, and it never arrived.
+	the whole message: a list too long for one page was the only way to pick a
+	container, and it never arrived.
 	`page_data(n)` is what the arrow to page n sends.
 	"""
-	page, pages = core.update_keyboard_page(buttons, page)
+	page, pages = core.update_keyboard_page(shown, page)
 	size = core.UPDATE_KEYBOARD_PAGE_SIZE
-	shown = buttons[page * size:(page + 1) * size]
+	shown = shown[page * size:(page + 1) * size]
 	for start in range(0, len(shown), row_width):
 		markup.row(*shown[start:start + row_width])
 	if pages > 1:
-		arrows = []
-		if page > 0:
-			arrows.append(InlineKeyboardButton("◀️", callback_data=page_data(page - 1)))
-		arrows.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data=page_data(page)))
-		if page < pages - 1:
-			arrows.append(InlineKeyboardButton("▶️", callback_data=page_data(page + 1)))
-		markup.row(*arrows)
+		markup.row(*buttons.page_row(page, pages, page_data))
 
 
 def refuse(message):
@@ -333,56 +359,48 @@ def refuse(message):
 	return core.dead_end(message, back="schedMenu")
 
 
-def send_menu():
-	"""The /schedule menu: every task, and what can be done with them."""
+def menu_buttons(number, task):
+	"""What can be done with a task from the menu, under it there."""
+	about = lambda action, *more: "|".join((action, str(task["id"]), *more))
+	return "\n".join(buttons.row(pressed, about=number) for pressed in (
+		(button("schedule_button_edit", about("schedOpen")), button("schedule_button_run_now", about("schedMenuRun"))),
+		(button("schedule_button_disable", about("schedMenuSwitch", "off"), buttons.RED) if task["enabled"]
+			else button("schedule_button_enable", about("schedMenuSwitch", "on"), buttons.GREEN),
+			button("schedule_button_delete", about("schedDelete"), buttons.RED))))
+
+
+def menu_screen():
+	"""The /schedule menu: every task, each with what can be done with it."""
 	tasks = core.schedule_manager.all()
 	parts = [get_text("schedule_menu_title")]
 	if tasks:
 		for number, task in enumerate(tasks, 1):
-			parts.append(f"{title(f'{number}. ' + html.escape(task['name']), 3)}\n{table(state_rows(task) + task_rows(task, skip=('name',)))}")
+			parts.append(f"{title(f'{number}. ' + html.escape(task['name']), 3)}\n{table(state_rows(task) + task_rows(task, skip=('name',), brief=True, opens=True))}\n{menu_buttons(number, task)}")
+		parts[-1] += "\n<hr/>"
 	else:
 		parts.append(get_text("schedule_no_schedules"))
 
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(button("schedule_button_add", "schedAdd"))
-	if tasks:
-		markup.add(button("schedule_button_edit", "schedPick|edit"),
-					button("schedule_button_delete", "schedPick|delete", buttons.RED))
 	markup.add(button("button_close", "cerrar"))
+	return "\n\n".join(parts), markup
+
+
+def send_menu(said=None):
+	"""The menu, led by what has just been done, in the same message: in one of its own, the menu was sent again under it."""
+	text, markup = menu_screen()
+	if said:
+		text = f"{said}\n\n{text}"
 	# Split like any long listing: past 4096 characters, about twenty tasks,
 	# Telegram refused the menu and with it the only way to manage them.
-	core.send_split_message("\n\n".join(parts), reply_markup=markup)
+	sent = core.send_split_message(text, reply_markup=markup)
+	if sent:
+		core.note_trail(sent, [["schedules"]])
 
 
-# Where a press in each list takes the task it names.
-PICK_TARGETS = {"edit": "schedOpen", "delete": "schedDelete"}
-
-
-def pick_markup(purpose, page=0):
-	markup = InlineKeyboardMarkup()
-	# To delete, all red. To edit, whether each one is on.
-	numbered = [buttons.state_button(str(number), purpose != "delete" and task["enabled"], f"{PICK_TARGETS[purpose]}|{task['id']}")
-				for number, task in enumerate(core.schedule_manager.all(), 1)]
-	add_page(markup, numbered, page, lambda n: f"schedPickPage|{purpose}|{n}", row_width=5)
-	# Back to the menu it was opened from. With only a way to close, the Back a
-	# screen opened from /start is given went past the menu, to /start itself.
-	return core._add_navigation(markup, "schedMenu")
-
-
-def send_pick_list(purpose):
-	"""The numbered list to choose a task from, to edit or to delete it."""
-	tasks = core.schedule_manager.all()
-	if not tasks:
-		refuse(get_text("schedule_no_schedules"))
-		return
-	header = get_text("schedule_select_to_edit" if purpose == "edit" else "schedule_select_to_delete")
-	names = "\n".join(f"<b>{number}.</b> {html.escape(task['name'])}" for number, task in enumerate(tasks, 1))
-	core.send_split_message(f"{header}\n{names}", reply_markup=pick_markup(purpose))
-
-
-def send_task(task):
+def task_screen(task):
 	"""A task's details, with a button for each thing about it that can change."""
-	text = f"{title('⏰ ' + html.escape(task['name']))}\n{table(state_rows(task) + task_rows(task, skip=('name',)))}"
+	text = f"{title('⏰ ' + html.escape(task['name']))}\n{table(state_rows(task) + task_rows(task, skip=('name',), opens=True))}"
 	markup = InlineKeyboardMarkup(row_width=1)
 	for field in editable_fields(task):
 		markup.add(button(f"schedule_edit_{field}", f"schedField|{task['id']}|{field}"))
@@ -394,34 +412,78 @@ def send_task(task):
 		markup.add(button("schedule_button_disable", f"schedSwitch|{task['id']}|off", buttons.RED))
 	else:
 		markup.add(button("schedule_button_enable", f"schedSwitch|{task['id']}|on", buttons.GREEN))
-	# Back to the list the task was picked from, one step, as every other Back.
-	# With only a way to close, the Back of a screen opened from /start took
-	# its place, and that one goes all the way to /start: two screens too far.
-	core._add_navigation(markup, "schedPick|edit")
-	core.send_message(message=f"{text}{last_run_log(task)}\n{get_text('schedule_edit_what')}", reply_markup=markup)
+	# Back to the menu, one step, as every other Back. With only a way to
+	# close, the Back of a screen opened from /start took its place, and that
+	# one goes all the way to /start: two screens too far.
+	core._add_navigation(markup, "schedMenu")
+	return f"{text}{last_run_log(task)}\n{get_text('schedule_edit_what')}", markup
 
 
-def switch(task, enable):
-	"""Switches a task on or off, and shows it again."""
-	if enable and host_missing(task):
+def send_task(task, said=None):
+	"""A task's details. `said` as in send_menu."""
+	text, markup = task_screen(task)
+	if said:
+		text = f"{said}\n\n{text}"
+	sent = core.send_message(message=text, reply_markup=markup)
+	if sent:
+		core.note_trail(sent, [["schedule", task["id"]]])
+
+
+def show_again(task_id=None):
+	"""The screen a container was opened from: a task's details, or the menu when it was there or the task is gone."""
+	task = core.schedule_manager.get(task_id) if task_id is not None else None
+	if task:
+		send_task(task)
+	else:
+		send_menu()
+
+
+def switch(ctx, paint):
+	"""
+	Switches a task on or off, and paints again the screen it was pressed on,
+	with `paint`: as any other switch, all that is seen to change is its button
+	and what it says. Saying it in a message of its own took the menu's place,
+	and the menu was sent again under it.
+	"""
+	if ctx.value not in ("on", "off"):
+		return
+	enable = ctx.value == "on"
+	task = task_of_button(ctx)
+	if task and enable and host_missing(task):
 		# Its next firing would only switch it off again. It has to be moved
 		# first, so its details come back with the button that does it.
 		key = ("schedule_enable_host_missing_prune" if task["action"] == "prune"
 				else "schedule_enable_host_missing_container")
+		core.leave_screen(ctx.chatId, ctx.messageId)
 		core.send_message(message=get_text(key, html.escape(task["name"])))
 		send_task(task)
 		return
-	task = core.schedule_manager.update(task["id"], enabled=enable)
+	task = core.schedule_manager.update(task["id"], enabled=enable) if task else None
 	if task is None:
+		core.leave_screen(ctx.chatId, ctx.messageId)
 		refuse(get_text("error_invalid_selection"))
 		return
-	core.send_message(message=get_text("schedule_enabled" if enable else "schedule_disabled", html.escape(task["name"])))
-	send_task(task)
+	paint(ctx, task)
+
+
+def paint_task(ctx, task):
+	text, markup = task_screen(task)
+	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup)
+	# Its container can be opened from it, also in one sent before it could.
+	core.set_trail(ctx.chatId, ctx.messageId, [["schedule", task["id"]]])
+
+
+def paint_menu(ctx, _task):
+	text, markup = menu_screen()
+	core.set_trail(ctx.chatId, ctx.messageId, [["schedules"]])
+	if not core.edit_split_message(text, ctx.chatId, ctx.messageId, reply_markup=markup):
+		core.leave_screen(ctx.chatId, ctx.messageId)
+		send_menu()
 
 
 def ask_delete(task):
 	"""Asks before deleting: a cron and a command typed long ago are not easily written again."""
-	markup = core.create_confirm_keyboard(f"schedDeleteYes|{task['id']}", back_callback="schedPick|delete", style=buttons.RED)
+	markup = core.create_confirm_keyboard(f"schedDeleteYes|{task['id']}", back_callback="schedMenu", style=buttons.RED)
 	core.send_message(message=get_text("schedule_delete_confirm", html.escape(task["name"])), reply_markup=markup)
 
 
@@ -431,8 +493,7 @@ def delete(task_id):
 		refuse(get_text("error_invalid_selection"))
 		return
 	forget_run(task_id)
-	core.send_message(message=get_text("schedule_deleted", html.escape(removed["name"])))
-	send_menu()
+	send_menu(get_text("schedule_deleted", html.escape(removed["name"])))
 
 
 # ============================================================================
@@ -487,6 +548,12 @@ def load_state(user_id):
 	return state if isinstance(state, dict) and state.get("asking") else None
 
 
+def typed_state(user_id):
+	"""The question open for `user_id` when it is answered by typing, or None."""
+	state = load_state(user_id)
+	return state if state and state["asking"] in TYPED else None
+
+
 def save_state(user_id, state):
 	"""Keeps the question, with where and when it was asked: only there, and for a while, can it be answered."""
 	core.write_cache_item(f"schedule_state_{user_id}", core.asked_here(state))
@@ -530,10 +597,10 @@ def add_way_out(markup):
 	return markup
 
 
-def containers():
-	"""The containers a task can act on, on every host that answers, as [host, name, icon]. Never the bot's own."""
+def containers(sections):
+	"""The containers a task can act on among `sections`, as hosts_with_containers gives them, as [host, name, icon]. Never the bot's own."""
 	return [[entry["id"], container.name, core.get_status_emoji(container.status, container.name, container, entry["id"])]
-			for entry, _owner, listed in core.hosts_with_containers()
+			for entry, _owner, listed in sections
 			for container in listed
 			if not core.is_own_container(entry["id"], container.id, container.name)]
 
@@ -585,7 +652,7 @@ def task_of(state):
 	return core.schedule_manager.get(state["task_id"])
 
 
-def ask(user_id, state, error_key=None):
+def ask(user_id, state, refused=None):
 	"""
 	Sends the question `state` is at, in place of the one before it, with why
 	the last answer was refused when it was.
@@ -598,10 +665,12 @@ def ask(user_id, state, error_key=None):
 		refuse(get_text("error_invalid_selection"))
 		return
 	if field == "container" and not state.get("choices"):
-		state["choices"], state["page"] = containers(), 0
+		sections = core.hosts_with_containers()
+		state["choices"], state["page"] = containers(sections), 0
 		if not state["choices"]:
-			close(user_id, state)
-			refuse(get_text("error_no_containers_available"))
+			# To what was asked before, with all that has been answered: a host
+			# that does not answer for a moment threw the whole task away.
+			go_back(user_id, state, core.nothing_text(get_text("error_no_containers_available"), core.unreachable_hosts(sections)))
 			return
 
 	if field == "confirm":
@@ -620,8 +689,8 @@ def ask(user_id, state, error_key=None):
 			text = f"{table(answered)}\n{asked}" if answered else asked
 		else:
 			text = f"{asked}\n{footer(get_text('current_value') + ': ' + field_text(field, task))}"
-	if error_key:
-		text = f"<b>{get_text(error_key)}</b>\n\n{text}"
+	if refused:
+		text = f"{refused}\n\n{text}"
 
 	core.leave_message(state.get("prompt"))
 	sent = core.send_message(message=text, reply_markup=markup)
@@ -634,7 +703,7 @@ def ask(user_id, state, error_key=None):
 		forget_state(user_id)
 
 
-def ask_next(user_id, state, error_key=None):
+def ask_next(user_id, state, refused=None):
 	"""Asks the first thing the new task lacks, or to confirm it once it has everything."""
 	task = state["task"]
 	for field in fields_in_order(task.get("action")):
@@ -648,10 +717,10 @@ def ask_next(user_id, state, error_key=None):
 				task["host"] = hosts[0]["id"]
 				continue
 		state["asking"] = field
-		ask(user_id, state, error_key)
+		ask(user_id, state, refused)
 		return
 	state["asking"] = "confirm"
-	ask(user_id, state, error_key)
+	ask(user_id, state, refused)
 
 
 def start(user_id, state):
@@ -707,7 +776,7 @@ def answer(user_id, state, raw):
 			return
 		task = core.schedule_manager.update(state["task_id"], **changes)
 	except ScheduleError as e:
-		ask(user_id, state, e.key)
+		ask(user_id, state, f"<b>{get_text(e.key)}</b>")
 		return
 	except OSError as e:
 		close(user_id, state)
@@ -717,14 +786,14 @@ def answer(user_id, state, raw):
 	if task is None:
 		refuse(get_text("error_invalid_selection"))
 		return
-	core.send_message(message=get_text("schedule_updated_success", html.escape(task["name"])))
-	send_task(task)
+	send_task(task, get_text("schedule_updated_success", html.escape(task["name"])))
 
 
-def go_back(user_id, state):
+def go_back(user_id, state, why=None):
 	"""
 	One step back from a question: to the task when it is being edited, and
 	while making one to the question before, or to the menu from the first.
+	`why`, when it is not for having asked to.
 	"""
 	if state["asking"] == "cron" and state.get("when"):
 		state["when"].pop()
@@ -734,20 +803,20 @@ def go_back(user_id, state):
 		task = task_of(state)
 		close(user_id, state)
 		if task:
-			send_task(task)
+			send_task(task, why)
 		else:
-			send_menu()
+			send_menu(why)
 		return
 	answered = state.get("answered") or []
 	if not answered:
 		close(user_id, state)
-		send_menu()
+		send_menu(why)
 		return
 	last = answered.pop()
 	state["answered"] = answered
 	for field in ("container", "host") if last == "container" else (last,):
 		state["task"].pop(field, None)
-	ask_next(user_id, state)
+	ask_next(user_id, state, why)
 
 
 def confirm(user_id, state):
@@ -761,7 +830,7 @@ def confirm(user_id, state):
 		if e.field in task:
 			for field in (("container", "host") if e.field in ("container", "host") else (e.field,)):
 				task.pop(field, None)
-			ask_next(user_id, state, e.key)
+			ask_next(user_id, state, f"<b>{get_text(e.key)}</b>")
 		else:
 			close(user_id, state)
 			refuse(get_text(e.key))
@@ -771,8 +840,7 @@ def confirm(user_id, state):
 		refuse(get_text("error_adding_schedule", html.escape(str(e))))
 		return
 	close(user_id, state)
-	core.send_message(message=get_text("schedule_added_success", html.escape(added["name"])))
-	send_menu()
+	send_menu(get_text("schedule_added_success", html.escape(added["name"])))
 
 
 def handle_text(user_id, message):
@@ -807,10 +875,14 @@ def handle_text(user_id, message):
 # for whoever it belongs to; the question takes its own message away when it
 # is really over.
 
+def task_of_button(ctx):
+	"""The task a button names, or None."""
+	return core.schedule_manager.get(int(ctx.scheduleId) if str(ctx.scheduleId).isdecimal() else None)
+
+
 def pressed_task(ctx):
 	"""The task a button names, or None after saying it is gone."""
-	task_id = int(ctx.scheduleId) if str(ctx.scheduleId).isdecimal() else None
-	task = core.schedule_manager.get(task_id)
+	task = task_of_button(ctx)
 	if task is None:
 		refuse(get_text("error_invalid_selection"))
 	return task
@@ -837,6 +909,9 @@ def pressed_state(ctx):
 		close(ctx.userId, state)
 		refuse(get_text("error_invalid_selection"))
 		return None
+	# It waited for the one before, which may have asked the next question on
+	# this message: that is what it answers, or closes.
+	core.note_press(ctx.chatId, ctx.messageId, ctx.call.data)
 	return state
 
 
@@ -851,18 +926,12 @@ def cb_schedMenu(ctx):
 	send_menu()
 
 
+# The list to choose a task from, before each had its buttons in the menu. One
+# may still be in a chat.
+@callback(name="schedPickPage", params=("field", "value"))
 @callback(name="schedPick", params=("field",))
 def cb_schedPick(ctx):
-	if ctx.field not in PICK_TARGETS:
-		refuse(get_text("error_invalid_selection"))
-		return
-	send_pick_list(ctx.field)
-
-
-@callback(name="schedPickPage", params=("field", "value"), keeps_message=True)
-def cb_schedPickPage(ctx):
-	if ctx.field in PICK_TARGETS:
-		core.edit_message_reply_markup(ctx.chatId, ctx.messageId, pick_markup(ctx.field, ctx.value))
+	send_menu()
 
 
 @callback(name="schedOpen", params=("scheduleId",))
@@ -870,6 +939,24 @@ def cb_schedOpen(ctx):
 	task = pressed_task(ctx)
 	if task:
 		send_task(task)
+
+
+# It leaves its message itself: the menu in several pieces stays.
+@callback(name="schedContainer", params=("scheduleId",), keeps_message=True, once=True)
+def cb_schedContainer(ctx):
+	"""The /info of a task's container, from its name in the menu or in its details."""
+	task = pressed_task(ctx)
+	if not task or not task.get("container"):
+		return
+	host, name = task["host"], task["container"]
+	current_id, silent = core.locate_container_on_host(host, name)
+	if silent is not None:
+		raise host_registry.HostUnavailable(host, silent)
+	trail = core.leave_for_name(ctx.chatId, ctx.messageId)
+	if current_id:
+		core.info(core.make_ref(host, current_id), name, trail)
+	else:
+		core.dead_end(f'{core.host_label(host)}{get_text("container_does_not_exist", html.escape(name))}')
 
 
 @callback(name="schedField", params=("scheduleId", "field"))
@@ -884,24 +971,62 @@ def cb_schedField(ctx):
 	start(ctx.userId, {"task_id": task["id"], "asking": ctx.field})
 
 
-@callback(name="schedSwitch", params=("scheduleId", "value"))
+@callback(name="schedSwitch", params=("scheduleId", "value"), keeps_message=True, once=True)
 def cb_schedSwitch(ctx):
-	task = pressed_task(ctx)
-	if task and ctx.value in ("on", "off"):
-		switch(task, ctx.value == "on")
+	switch(ctx, paint_task)
 
 
-@callback(name="schedRun", params=("scheduleId",))
-def cb_schedRun(ctx):
-	task = pressed_task(ctx)
-	if not task:
+@callback(name="schedMenuSwitch", params=("scheduleId", "value"), keeps_message=True, once=True)
+def cb_schedMenuSwitch(ctx):
+	switch(ctx, paint_menu)
+
+
+# The tasks being run from their button. It stays on the screen meanwhile, for
+# whoever presses it again: a slow restart was done twice.
+_being_run = set()
+_being_run_lock = threading.Lock()
+
+
+def run_now(ctx, paint):
+	"""
+	Runs a task, with what it does said below, and paints again the screen it
+	was pressed on, which stays: turned into "restarting…" and back, the menu
+	went away and came. Not when it shows something else by then. A command or
+	a prune is still running by then: its result comes when it ends, in its
+	details next time they are opened.
+	"""
+	task = task_of_button(ctx)
+	if task is None:
+		core.answer_callback_quietly(ctx.call.id)
+		core.leave_screen(ctx.chatId, ctx.messageId)
+		refuse(get_text("error_invalid_selection"))
 		return
-	scheduler.run_task(task)
-	# Shown again with how it went. A command or a prune is still running:
-	# its result comes when it ends, in its details next time they are opened.
+	with _being_run_lock:
+		already = task["id"] in _being_run
+		_being_run.add(task["id"])
+	core.answer_callback_quietly(ctx.call.id, text=get_text("schedule_running_already") if already else None)
+	if already:
+		return
+	try:
+		scheduler.run_task(task, pressed=True)
+	finally:
+		with _being_run_lock:
+			_being_run.discard(task["id"])
+	if core.moved_on(ctx.chatId, ctx.messageId):
+		return
+	# Deleted meanwhile, the menu says which ones are left.
 	task = core.schedule_manager.get(task["id"])
-	if task:
-		send_task(task)
+	(paint if task else paint_menu)(ctx, task)
+
+
+@callback(name="schedMenuRun", params=("scheduleId",), keeps_message=True, once=True, answer_immediately=False)
+def cb_schedMenuRun(ctx):
+	run_now(ctx, paint_menu)
+
+
+@callback(name="schedRun", params=("scheduleId",), keeps_message=True, once=True, answer_immediately=False)
+def cb_schedRun(ctx):
+	run_now(ctx, paint_task)
 
 
 @callback(name="schedDelete", params=("scheduleId",))
@@ -1038,6 +1163,7 @@ class Scheduler:
 		The @reboot tasks run here and not on the main thread, where an exec
 		that hangs held up the start of polling with it.
 		"""
+		close_interrupted_runs()
 		self._run_reboot_tasks()
 		while True:
 			try:
@@ -1060,6 +1186,7 @@ class Scheduler:
 			self._check_down_hosts()
 		except Exception as e:
 			debug(f"Could not check the hosts whose schedules were skipped: {e}")
+		starting = self._last_minute is None
 		due = self._minutes_due(now)
 		if not due:
 			return
@@ -1071,6 +1198,10 @@ class Scheduler:
 			# Once even if it matches more than one of the minutes made up for:
 			# catching up is about not losing a run, not about bunching them.
 			if task["enabled"] and task["cron"] != "@reboot" and any(fires(task["cron"], minute) for minute in due):
+				if starting and 0 <= last_run_at(task) - due[0].timestamp() < 60:
+					# The bot restarted within the minute it had run it in.
+					debug(f"Schedule {task['name']} had already run in this minute")
+					continue
 				self.run_task(task)
 
 	def _minutes_due(self, now):
@@ -1105,11 +1236,12 @@ class Scheduler:
 			self._last_minute = due[-1]
 		return due
 
-	def run_task(self, task):
+	def run_task(self, task, pressed=False):
 		"""
 		Runs one task now, notes how it went for its details, and returns that:
 		"ok", "skipped", "failed", or "running" for a command or a prune, whose
-		end is noted when it comes.
+		end is noted when it comes. `pressed` is for Run now, which asks the
+		host whatever was known of it.
 
 		Only a host removed from the bot switches a task off: it is not coming
 		back, and the task has to be moved. A paused host, one that does not
@@ -1118,12 +1250,12 @@ class Scheduler:
 		used to cost the task for good.
 		"""
 		forget_failures()
-		outcome, reason, *args = self._attempt(task)
+		outcome, reason, *args = self._attempt(task, pressed)
 		if outcome != "running":
 			record_run(task["id"], outcome, reason, *args)
 		return outcome
 
-	def _attempt(self, task):
+	def _attempt(self, task, pressed=False):
 		action = task["action"]
 		name = html.escape(task["name"])
 		try:
@@ -1147,7 +1279,7 @@ class Scheduler:
 			if host_registry.is_paused(host):
 				debug(f"Schedule {task['name']} skipped: host {host_registry.alias(host)} is paused")
 				return "skipped", "schedule_reason_host_paused"
-			if host in self._down_hosts:
+			if host in self._down_hosts and not pressed:
 				# Asked once a minute whether it is back, in _check_down_hosts.
 				# Asked by every task too, each one waited out the timeout in
 				# turn and held up every task behind it.
@@ -1186,7 +1318,7 @@ class Scheduler:
 				if first:
 					self._down_hosts[e.host_id] = time.monotonic()
 			if first:
-				self._notify(get_text("schedule_skipped_host_down", name, core.host_alias(e.host_id)))
+				core.notify_or_keep(("schedules, host", e.host_id), get_text("schedule_skipped_host_down", name, core.host_alias(e.host_id)))
 			return "skipped", "schedule_reason_host_down"
 		except Exception as e:
 			error(f"Error running schedule {task['name']} [{action}]: [{e}]")
@@ -1208,8 +1340,9 @@ class Scheduler:
 		except Exception as e:
 			raise host_registry.HostUnavailable(host, str(e))
 		key = (task["id"], host, container_name)
-		texts = (html.escape(task["name"]), html.escape(container_name))
 		missing = container is None
+		ref = None if missing else core.container_ref(host, container)
+		texts = (html.escape(task["name"]), core.named(ref, container_name))
 		# Under the lock only what is noted, so Run now and the scheduler cannot
 		# both say it: what is asked of Docker above can take its timeout.
 		with self._lock:
@@ -1218,15 +1351,16 @@ class Scheduler:
 				(self._missing.add if missing else self._missing.discard)(key)
 		if changed:
 			notice = "schedule_skipped_container_missing" if missing else "schedule_container_back"
-			self._notify(core.host_label(host) + get_text(notice, *texts))
+			core.notify_or_keep(("schedules, container", *key), core.host_label(host) + get_text(notice, *texts))
 		if missing:
 			warning(f"Schedule {task['name']} skipped: container {container_name} is not on {host}")
 			return None
-		return core.container_ref(host, container)
+		return ref
 
 	def _queue_prune(self, owner, task):
 		"""Leaves a scheduled prune to the prune worker, starting it if needed."""
-		self._prunes.put((owner, task))
+		# With where Run now was pressed, which is where it answers.
+		self._prunes.put((owner, task, core.reply_target()))
 		with self._prune_lock:
 			if self._prune_worker is None or not self._prune_worker.is_alive():
 				self._prune_worker = threading.Thread(target=self._prune_loop, name="scheduled-prunes", daemon=True)
@@ -1241,12 +1375,16 @@ class Scheduler:
 		host only get Docker's "already running".
 		"""
 		while True:
-			owner, task = self._prunes.get()
+			owner, task, target = self._prunes.get()
 			try:
+				if target:
+					core.set_reply_context(*target)
 				self._run_prune(owner, task)
 			except Exception as e:
 				error(f"Error running scheduled prune {task['name']}: [{e}]")
 				record_run(task["id"], "failed", "schedule_reason_error")
+			finally:
+				core.clear_reply_context()
 
 	def _run_prune(self, owner, task):
 		forget_failures()
@@ -1268,13 +1406,6 @@ class Scheduler:
 		loading = core.send_message(message=get_text("loading_file"))
 		core.send_document(document=core.get_temporal_file(details, get_text(f"button_{prune_type}")),
 							reply_markup=core.create_simple_keyboard("button_close"), caption=message, over=loading)
-
-	def _notify(self, message):
-		"""One of the scheduler's own notices, kept quiet while muted."""
-		if core.is_muted():
-			debug(f"Message [{message}] omitted because muted")
-			return
-		core.send_message_to_notification_channel(message=message)
 
 	def _check_down_hosts(self):
 		"""
@@ -1298,19 +1429,18 @@ class Scheduler:
 		# Asked without the lock: a host that does not answer takes its timeout,
 		# and Run now would wait it out.
 		entries = {host_id: host_registry.host(host_id) for host_id in down}
-		statuses = host_registry.status_snapshot(entries=[entry for entry in entries.values() if entry])
+		statuses = host_registry.status_snapshot(entries=[entry for entry in entries.values() if entry and not entry.get("paused")])
 		with self._lock:
 			for host_id, entry in entries.items():
-				if entry is None:
-					# Removed meanwhile: nothing will come back.
+				if entry is None or entry.get("paused"):
+					# Removed meanwhile, or paused: nothing will come back, and
+					# a paused host is not to be asked anything.
 					self._down_hosts.pop(host_id, None)
 			back = {host_id: self._down_hosts.pop(host_id) for host_id, (ok, _reason) in statuses.items()
 					if ok and host_id in self._down_hosts}
 		for host_id, since in back.items():
-			announced_there = (core.HostAvailability.watched(entries[host_id])
-								and time.monotonic() - since >= core.HostAvailability.DOWN_AFTER_SECONDS)
-			if not announced_there:
-				self._notify(get_text("schedule_host_back", core.host_alias(host_id)))
+			if not core.event_monitors.availability.tells_return(host_id, since):
+				core.notify_or_keep(("schedules, host", host_id), get_text("schedule_host_back", core.host_alias(host_id)))
 
 
 scheduler = Scheduler()
