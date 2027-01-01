@@ -18,6 +18,7 @@ from datetime import datetime
 
 import requests
 
+import buttons
 import host_registry
 from docker_update import is_major_upgrade
 from i18n import get_text
@@ -52,9 +53,9 @@ def table(rows, header=None):
 	return "\n".join(["<table>"] + ([line(header, "th")] if header else []) + [line(row, "td") for row in rows] + ["</table>"])
 
 
-def folded(summary, content):
-	"""A part that shows only its summary until it is tapped."""
-	return f"<details><summary>{summary}</summary>\n{content}\n</details>"
+def folded(summary, content, opened=False):
+	"""A part that shows only its summary until it is tapped, or that is already `opened`."""
+	return f"<details{' open' if opened else ''}><summary>{summary}</summary>\n{content}\n</details>"
 
 
 def footer(text):
@@ -88,13 +89,18 @@ EVENT_LOG_MAX_CHARS = 1500
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
+def plain_log(text):
+	"""What a process printed, without the codes that colour it in a terminal: in a message they are only noise."""
+	return _ANSI_ESCAPE.sub("", str(text or ""))
+
+
 def log_excerpt(text):
 	"""
 	A block of log lines for a message: colours stripped, long lines cut, the
 	whole kept to the end that matters — the error is last — and escaped.
 	None when nothing is left.
 	"""
-	lines = [_ANSI_ESCAPE.sub("", line).rstrip() for line in str(text or "").splitlines()]
+	lines = [line.rstrip() for line in plain_log(text).splitlines()]
 	lines = [line if len(line) <= 300 else line[:300] + "…" for line in lines if line.strip()]
 	if not lines:
 		return None
@@ -179,7 +185,9 @@ def telegram_tail(text, limit):
 			break
 		start -= 1
 	tail = text[start:]
-	if start > 0 and text[start - 1] != "\n" and "\n" in tail:
+	# Not counting the one it ends with: cut there, nothing was left of a last
+	# line that did not fit whole.
+	if start > 0 and text[start - 1] != "\n" and "\n" in tail.rstrip("\n"):
 		tail = tail[tail.index("\n") + 1:]
 	return tail
 
@@ -319,34 +327,44 @@ def version_lines(old, new):
 	return f"\n{text}" if text else ""
 
 
-def container_line(name, old=None, new=None):
+def container_line(name, old=None, new=None, opens=None):
 	"""
 	One container in a list of updates: its name, and its versions or "".
-	The host is what it goes under; see by_host.
+	The host is what it goes under; see by_host. `opens` is what tapping the
+	name sends, for one that opens something.
 	"""
-	return html.escape(str(name)), version_lines(old, new).lstrip("\n")
+	return buttons.link(name, opens) if opens else html.escape(str(name)), version_lines(old, new).lstrip("\n")
 
 
-def by_host(entries):
+def by_host(entries, rows=None):
 	"""
 	(host_id, container_line) pairs, each container under its host — or with
 	nothing over them with a single host, where there is no host to speak of.
 	In the order given: the lists are already walked host by host.
 
+	With the bot left with one host, a list from before may still have two: then
+	each is said.
+
 	A table, with no header: a name and two versions say what they are. Only
 	the names when no version is known. The host in bold, not as a title: it
 	goes under the one that says what the list is, and has to look less.
+
+	`rows` are the buttons that go under the containers of each host, by host.
 	"""
+	rows = rows or {}
 	groups = {}
 	for host_id, line in entries:
 		groups.setdefault(host_id, []).append(line)
 	blocks = []
-	for host_id, lines in groups.items():
+	hosts = dict.fromkeys([*groups, *rows])
+	unsaid = host_registry.is_single_host() and len(hosts) < 2
+	for host_id in hosts:
+		lines = groups.get(host_id, [])
 		names = [f"<b>{name}</b>" for name, _versions in lines]
 		shown = (table(lines) if any(versions for _name, versions in lines)
-				else bullets(names) if len(names) > 1 else names[0])
-		blocks.append(shown if host_registry.is_single_host()
-						else f"🖥️ <b>{html.escape(host_registry.alias(host_id))}</b>\n{shown}")
+				else bullets(names) if len(names) > 1 else "".join(names))
+		host = "" if unsaid else f"🖥️ <b>{html.escape(host_registry.alias(host_id))}</b>"
+		blocks.append("\n".join(filter(None, (host, shown, rows.get(host_id)))))
 	return "\n\n".join(blocks)
 
 
@@ -406,6 +424,11 @@ def render_container_info(info):
 	e = lambda value: html.escape(str(value))
 	now = time.time()
 
+	def named(kind, name, plain=e):
+		"""Another container by its name, or by its service's, which opens its own /info when it is known which one it is."""
+		ref = ((info.get("refs") or {}).get(kind) or {}).get(name)
+		return buttons.link(name, f"open|{ref[0]}") if ref else plain(name)
+
 	# State
 	status = info["status"]
 	emoji, key = {"running": ("🟢", "info_running"), "paused": ("🟠", "info_paused"),
@@ -414,8 +437,8 @@ def render_container_info(info):
 	if info.get("own"):
 		emoji = "👑"
 	state = f"<b>{get_text(key)}</b>"
-	if info.get("since"):
-		state += " · " + time_ago(now - info["since_seconds"], get_text("info_ago", human_duration(info["since_seconds"])))
+	if info.get("since_at"):
+		state += " · " + time_ago(info["since_at"], get_text("info_ago", human_duration(now - info["since_at"])))
 	parts = [title(f"{emoji} {e(info['name'])}"),
 				_join([f"🖥️ <b>{e(info['host'])}</b>" if info.get("host") else "", state])]
 	if status not in ("running", "paused", "restarting", "created"):
@@ -495,17 +518,19 @@ def render_container_info(info):
 		links.append(f"📋 <a href=\"{html.escape(info['release_notes_url'], quote=True)}\">{get_text(key)}</a>")
 	if info.get("registry_url"):
 		links.append(f"🔗 <a href=\"{html.escape(info['registry_url'], quote=True)}\">{e(info.get('registry_name') or info['registry_url'])}</a>")
-	parts.append(folded(f"🏷️ {get_text('info_image')}", "\n".join([table(image)] + ([_join(links)] if links else []))))
+	copy = buttons.copy_button(get_text("button_copy_image"), info["image"])
+	parts.append(folded(f"🏷️ {get_text('info_image')}", "\n".join(filter(None, (
+		table(image), _join(links), buttons.row([copy]) if copy else "")))))
 
 	# Network
 	network = []
 	if info.get("network_of"):
-		network.append(f"🔒 {get_text('info_uses_network_of')}: {_code(info['network_of'])}")
+		network.append(f"🔒 {get_text('info_uses_network_of')}: {named('containers', info['network_of'], _code)}")
 	elif info.get("network_mode"):
 		network.append(_code(info["network_mode"]))
 	network += _capped(info.get("networks") or [], lambda n: f"{e(n[0])}: {_code(n[1])}" if n[1] else e(n[0]))
 	if info.get("shared_by"):
-		network.append(f"🔒 {get_text('info_network_shared_by')}: " + ", ".join(e(n) for n in info["shared_by"]))
+		network.append(f"🔒 {get_text('info_network_shared_by')}: " + ", ".join(named("containers", n) for n in info["shared_by"]))
 	if network:
 		parts.append(folded(f"🌐 {get_text('info_network')}", bullets(network)))
 
@@ -523,7 +548,7 @@ def render_container_info(info):
 		compose = [get_text('info_compose_project', f"<b>{e(info['compose_project'])}</b>", f"<b>{e(info.get('compose_service') or '?')}</b>")]
 		for key, names in (("info_depends_on", info.get("depends_on")), ("info_dependents", info.get("dependents"))):
 			if names:
-				compose.append(f"{get_text(key)}: " + ", ".join(e(name) for name in names))
+				compose.append(f"{get_text(key)}: " + ", ".join(named("services", name) for name in names))
 		parts.append(folded("🧩 Compose", bullets(compose)))
 
 	# What the bot does with it on a schedule. What it does with a new version
@@ -533,9 +558,9 @@ def render_container_info(info):
 		parts.append(folded(f"⏰ {get_text('info_schedule')}", bullets(f"{e(name)} · {describe_cron(cron) or _code(cron)}" for name, cron in info["schedules"])))
 
 	last_check = ""
-	if info.get("update_mode") != "ignore" and info.get("last_check_seconds") is not None:
-		seconds = info["last_check_seconds"]
-		last_check = f"🕐 {get_text('info_last_check')}: {time_ago(now - seconds, get_text('info_ago', human_duration(seconds)))}"
+	if info.get("update_mode") != "ignore" and info.get("last_check_at") is not None:
+		at = info["last_check_at"]
+		last_check = f"🕐 {get_text('info_last_check')}: {time_ago(at, get_text('info_ago', human_duration(now - at)))}"
 	parts.append(footer("<br>".join(filter(None, (
 		_join([f"🆔 {_code(info['short_id'])}", get_text('info_container_created', e(info['created'])) if info.get("created") else ""]), last_check)))))
 	return "\n".join(parts)

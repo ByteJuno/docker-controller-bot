@@ -20,7 +20,7 @@
 
 > Control all your Docker containers from a single place: your Telegram.
 
-![Docker-Controller-Bot](https://github.com/dgongut/pictures/blob/main/Docker-Controller-Bot/mockup.png)
+![Docker-Controller-Bot](assets/cover-en.png)
 
 Are you searching for [![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/docker-controller-bot)?
 
@@ -110,6 +110,19 @@ volumes:
 
 ## ✨ What can it do?
 
+<table>
+  <tr>
+    <th width="33%">🔍 <code>/info</code></th>
+    <th width="33%">⬆️ Updates</th>
+    <th width="33%">🖥️ Several servers</th>
+  </tr>
+  <tr>
+    <td><img src="assets/info-en.png" alt="A container's details, with its buttons"></td>
+    <td><img src="assets/updates-en.png" alt="The list of updates and its result"></td>
+    <td><img src="assets/hosts-en.png" alt="Main menu and list of hosts"></td>
+  </tr>
+</table>
+
 - 📦 **Containers:** list, start, stop, restart and remove. With multi-selection on `/run`, `/stop` and `/restart`.
 - 🧩 **Compose:** detects your projects and groups them (project → containers).
 - 📊 **Diagnostics:** logs in the chat or as a file, `exec` inside containers, ports and detailed info.
@@ -158,12 +171,12 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 | Command | Description |
 |---|---|
 | `/start` | Main menu with buttons, grouped by kind of action |
-| `/list` | Full list of containers |
+| `/list` | Full list of containers, grouped by host if you have several. Tap the name of one, or of a project, to open its information |
 | `/run` `/stop` `/restart` | Start / stop / restart a container or a whole Compose project |
 | `/delete` | Remove a container or a whole Compose project |
 | `/exec` | Run a command inside a container |
 | `/logs` `/logfile` | Logs in the chat or as a file |
-| `/checkupdate` | Check whether a container, or a whole Compose project, has an update available |
+| `/checkupdate` | Check whether a container, a whole Compose project or all of them have an update available |
 | `/updateall` | Update every container, across every host at once. With nothing pending it says when that was checked and lets you check right then |
 | `/changetag` | Change the image tag (rollback or jump to another version). The ones of the same variant as yours come first |
 | `/compose` | Extract the `docker-compose` of a container or a project |
@@ -171,21 +184,25 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 | `/ports` | List used ports, check a specific one or generate a free one |
 | `/prune` | Clean up unused containers, images, networks, anonymous volumes or build cache. It says what it will delete before you confirm |
 | `/mute <minutes>` | Mute notifications for a number of minutes. Without them, you pick how long with buttons |
-| `/schedule` | Menu to create, edit and delete scheduled tasks |
+| `/schedule` | Your scheduled tasks, each with its buttons to edit it, run it right away, disable it or delete it |
 | `/settings` | Bot settings: language, columns, update checking, notification channel and **Docker hosts** |
 | `/version` `/donate` `/donors` | Current version / donate / list of donors |
 
 <details>
 <summary>🧩 My containers were created with <code>docker compose</code>, how do they look?</summary>
 
+![The /stop menu with the projects, and one of them open](assets/compose-en.png)
+
 If your containers were created with `docker compose`, the bot recognizes them automatically as a **project** and shows them grouped.
 
-Commands like `/run`, `/stop`, `/restart`, `/delete`, `/info` or `/compose` will show the project list first, and the containers when you pick a project. On `/run` and `/stop` only the services the action makes sense for are offered (stopped and running respectively), matching what the project button counter already showed. Start, stop, restart and delete actions can be applied to the **whole project** or to an individual container.
+Commands like `/run`, `/stop`, `/restart`, `/delete`, `/info` or `/compose` will show the list of projects; unfold one to see its containers. On `/run` and `/stop` only the services the action makes sense for are offered (stopped and running respectively), which are the ones the number next to the project counts. Start, stop, restart and delete actions can be applied to the **whole project** or to an individual container.
 
 </details>
 
 <details>
 <summary>⏰ Automate tasks with <code>/schedule</code></summary>
+
+![A scheduled task, and choosing when another one runs](assets/schedule-en.png)
 
 From `/schedule` you can create tasks that run on their own.
 
@@ -210,6 +227,7 @@ docker exec docker-controller-bot dcb-mute 0    # unmute
 - It waits for the bot to apply it, a couple of seconds, and exits non-zero if it has not.
 - The latest change wins, from the script or from `/mute`, longer or shorter.
 - Same limit as `/mute`.
+- When the mute ends, this one or that of `/mute`, the bot tells you what it only announces once and is still pending: updates found, containers failing their healthcheck or stuck in a restart loop, tasks left without their container. Not the starts and stops of that time.
 - If what you want is for the containers your backup stops to keep quiet, without silencing everything else, set them to "⚠️ Problems only": see *"What each container tells you about"*.
 - As in 4.x, you can also write by hand into `.muted_until`, inside the data volume (`/app/config`, or `/app/schedule` if your install still uses the 4.x one), the epoch second the mute ends at, or `0` to unmute: `sh -c 'echo $(( $(date +%s) + 3600 )) > /app/config/.muted_until'`. The bot applies it rounded up to the minute and deletes it, also when it finds it at startup.
 
@@ -486,6 +504,8 @@ In my case I couldn't get SSH working reliably on Synology, so I went with the *
 <details>
 <summary>🔄 Containers that update on their own, or aren't checked</summary>
 
+![Updates and notifications per container, in /settings](assets/per-container-en.png)
+
 By default, when there is a new version the bot tells you. For each container you can choose something else:
 
 - **🔄 Update on its own:** it is updated without asking as soon as the check finds a new version. Everything from the same check goes together, in a single summary message, as if you had ticked them in `/updateall`.
@@ -506,6 +526,8 @@ See the full example in the FAQ: *"I've seen that you can add labels…"*.
 
 <details>
 <summary>🔔 What each container tells you about</summary>
+
+![Updates and notifications per container, in /settings](assets/per-container-en.png)
 
 By default the bot tells you everything that happens to a container: when it starts, when it stops, when it fails. For each one you can choose less:
 
@@ -616,9 +638,9 @@ services:
 <details>
 <summary>🧩 My containers were created with docker-compose and appear grouped, can I still manage just one?</summary>
 
-Yes. When you enter a project you'll see each container separately with its status, and you can act on it individually, just like with standalone containers.
+Yes. Unfold a project and you'll see each container separately with its status, and you can act on it individually, just like with standalone containers.
 
-The global actions (start, stop, restart or delete the whole project) are available as an extra button inside the project menu.
+The global actions (start, stop, restart or delete the whole project) are available as one more button, under its containers.
 </details>
 
 <details>
@@ -804,8 +826,7 @@ docker-controller-bot/
     ├── docker-compose.yaml
     ├── dev
     │   ├── Dockerfile_local
-    │   ├── Dockerfile_debug
-    │   ├── docker-compose.debug.yaml
+    │   ├── readme_images.sh           # draws the images of this README again
     │   └── bench_events.py            # what the event monitor costs, against a real Docker
     ├── src
     │   ├── docker-controller-bot.py   # entry point: imports and starts
@@ -846,10 +867,14 @@ docker-controller-bot/
         └── ...
 ```
 
-To bring it up, run in that path: `docker compose -f dev/docker-compose.debug.yaml up  -d --build --force-recreate`
-To stop and remove it: `docker compose down --rmi`
+To bring it up, in that path:
 
-To try out new changes, just save. Changes are reloaded on the fly.
+```bash
+docker build -t docker-controller-bot:local -f dev/Dockerfile_local .
+docker run --rm --name docker-controller-bot-local --env-file .env -v /var/run/docker.sock:/var/run/docker.sock -v ./src:/app -v ./config:/app/config docker-controller-bot:local
+```
+
+To try out new changes, just save: the bot restarts on its own. To stop and remove it, `Ctrl+C`.
 
 ### The tests
 
@@ -860,35 +885,5 @@ python3 tests/run_all.py
 They need no Docker: the SDK is stubbed and the settings are written into a temporary directory, so they run anywhere. A good part of them checks things that only show up at runtime — names a module does not define, locale keys nothing renders, buttons that would carry an id without its host, markup that drifted in one language — so if you touch code, run them before proposing the change.
 
 You can filter by module: `python3 tests/run_all.py test_hosts`.
-
-### Debugging with VS Code
-
-Open the repository folder in [Visual Studio Code](https://code.visualstudio.com/) you'll need the following extensions installed in VS Code:
-
-- [Docker](https://marketplace.visualstudio.com/items?itemName=ms-azuretools.vscode-docker)
-- [Python](https://marketplace.visualstudio.com/items?itemName=ms-python.python)
-
-#### Installing the extensions
-
-1. Open VS Code.
-2. Go to Extensions on the sidebar and search for “Docker” and “Python”.
-3. Install both extensions from the Marketplace.
-
-#### Setting Breakpoints
-
-1. Open the code file you want to debug.
-2. Click in the left margin next to the line of code where you want to set a breakpoint. A red dot will appear indicating the `breakpoint`.
-
-#### Starting the Debugger
-
-1. Go to the `Run` menu and select `Start Debugging` or press `F5`.
-2. VS Code will start using `docker-compose.debug.yaml` and launch the debugging session.
-3. The debug panel will open at the bottom, showing variables, the call stack, and the debug console.
-
-![Depuracion](assets/debug.gif)
-
-#### Debugging Conclusion
-
-- To stop the debugging session, go to `Run > Stop Debugging` or press `Shift+F5`
 
 </details>

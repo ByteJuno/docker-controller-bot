@@ -10,6 +10,8 @@ containers on every update. That extractor already solves the hard parts
 normalising devices, detecting hostname/network_mode conflicts), so this module
 only has to translate its output into Compose Spec keys.
 """
+import re
+
 import yaml
 
 from docker_compose_manager import COMPOSE_PROJECT_LABEL
@@ -33,10 +35,19 @@ _ComposeDumper.add_representer(
 	lambda dumper, data: dumper.represent_scalar("tag:yaml.org,2002:str", str(data), style="'"),
 )
 
+# Numbers for Compose's YAML and not for PyYAML's, which leaves them as they
+# are: a label with the commit 1234e56 came back as 1.234e+59.
+_NUMBER_LIKE = re.compile(r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|0o[0-7]+")
+_ComposeDumper.add_representer(
+	str,
+	lambda dumper, data: dumper.represent_scalar("tag:yaml.org,2002:str", data, style="'" if _NUMBER_LIKE.fullmatch(data) else None),
+)
+
 
 # Engine defaults. A value equal to any of these was not chosen by the user, so
 # writing it into the compose file would only add noise.
 DEFAULT_SHM_SIZE = 67108864  # 64MB
+DEFAULT_CPU_PERIOD = 100000  # microseconds
 DEFAULT_LOG_DRIVER = "json-file"
 DEFAULT_IPC_MODES = ("", "private")
 DEFAULT_RUNTIMES = ("", "runc")
@@ -209,6 +220,9 @@ class ComposeGenerator:
 	# ------------------------------------------------------------------
 	def _add_runtime(self, service):
 		self._set(service, "entrypoint", self._get("entrypoint"))
+		if self._get("entrypoint") == [""]:
+			# None, on an image that has one: see _strip_old_image_defaults.
+			service["entrypoint"] = []
 		self._set(service, "command", self._get("command"))
 		self._set(service, "user", self._get("user"))
 		self._set(service, "working_dir", self._get("working_dir"))
@@ -280,12 +294,25 @@ class ComposeGenerator:
 				mount_tmpfs.append(f"{target}:{','.join(flags)}" if flags else target)
 				continue
 			seen_targets.add(target)
-			if _is_named_volume(source):
+			kind = mount.get("Type") or "volume"
+			if kind != "image" and _is_named_volume(source):
 				self._named_volumes.add(source)
+			own = {"subpath": (mount.get(f"{kind.capitalize()}Options") or {}).get("Subpath"),
+					"nocopy": (mount.get("VolumeOptions") or {}).get("NoCopy")}
+			own = {option: value for option, value in own.items() if value}
+			if source and (kind == "image" or own):
+				# What the short syntax has no place for: an image was taken
+				# for a volume with its name, and a part of a volume for all
+				# of it.
+				entry = {"type": kind, "source": source, "target": target}
+				self._set(entry, "read_only", bool(mount.get("ReadOnly")))
+				self._set(entry, kind, own)
+				volumes.append(entry)
+				continue
 			entry = f"{source}:{target}" if source else target
-			if mount.get("ReadOnly"):
-				entry = f"{entry}:ro"
-			volumes.append(entry)
+			propagation = (mount.get("BindOptions") or {}).get("Propagation")
+			options = [option for option in ("ro" if mount.get("ReadOnly") else "", propagation if propagation != "rprivate" else "") if option]
+			volumes.append(f"{entry}:{','.join(options)}" if options else entry)
 
 		# `-v /data` with nothing before it: an anonymous volume the user
 		# asked for. The image's own VOLUMEs are left out, as its other
@@ -317,7 +344,11 @@ class ComposeGenerator:
 				entry = f"{host_port}:{container_port}" if host_port else container_port
 				# A wildcard host IP is the default, spelling it out adds nothing
 				if host_ip and host_ip not in ("0.0.0.0", "::"):
-					entry = f"{host_ip}:{entry}"
+					# With no port on the host its place is left empty, or the
+					# address is read as the port. And one of IPv6 goes in
+					# brackets, or where it ends cannot be told.
+					host_ip = f"[{host_ip}]" if ":" in host_ip else host_ip
+					entry = f"{host_ip}:{entry}" if host_port else f"{host_ip}::{entry}"
 				if protocol and protocol != "tcp":
 					entry = f"{entry}/{protocol}"
 				if entry not in ports:
@@ -515,6 +546,10 @@ class ComposeGenerator:
 
 	def _add_resources(self, service):
 		self._set(service, "mem_limit", _format_bytes(self.config.get("mem_limit")))
+		swap, memory = self.config.get("memswap_limit") or 0, self.config.get("mem_limit") or 0
+		if swap == -1 or swap > 0 and swap != 2 * memory:
+			# Twice the memory is what Docker gives when it was not said.
+			service["memswap_limit"] = -1 if swap == -1 else _format_bytes(swap)
 		self._set(service, "mem_reservation", _format_bytes(self.config.get("mem_reservation")))
 		self._set(service, "shm_size", self._shm_size())
 
@@ -542,8 +577,8 @@ class ComposeGenerator:
 			cpus = nano_cpus / 1000000000
 		else:
 			quota = self.config.get("cpu_quota") or 0
-			period = self.config.get("cpu_period") or 0
-			if quota <= 0 or period <= 0:
+			period = self.config.get("cpu_period") or DEFAULT_CPU_PERIOD
+			if quota <= 0:
 				return None
 			cpus = quota / period
 		return int(cpus) if cpus == int(cpus) else round(cpus, 3)

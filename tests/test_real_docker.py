@@ -379,7 +379,9 @@ def test_a_second_compose_keeps_the_main_network_and_its_mac():
 	Not on Docker 29, which never says a MAC was set by hand, nor on Docker
 	28 after a Compose that gives the network mode as an id (2.29), which
 	has it not say it either. Docker 25 to 27 still tell it by the MAC
-	itself, theirs coming from the address.
+	itself, theirs coming from the address. And 23 and 24 do not put it on
+	after one of those Compose, whoever writes the file: they only do it on a
+	network given by its name.
 	"""
 	from compose_generator import ComposeGenerator
 	_setup()
@@ -410,7 +412,7 @@ def test_a_second_compose_keeps_the_main_network_and_its_mac():
 			mode = after["HostConfig"]["NetworkMode"]
 			by_id = mode == client.networks.get(f"{PREFIX}zlan").id
 			assert mode == f"{PREFIX}zlan" or by_id, (generation, mode, document)
-			if not mac_unsaid:
+			if not mac_unsaid and not (by_id and _before_api("1.44")):
 				assert after["NetworkSettings"]["Networks"][f"{PREFIX}zlan"]["MacAddress"] == mac, (generation, document)
 				assert after["NetworkSettings"]["Networks"][f"{PREFIX}app"]["MacAddress"] != mac, (generation, document)
 			mac_unsaid = mac_unsaid or (by_id and not docker.utils.version_lt(client.api._version, "1.48"))
@@ -615,6 +617,11 @@ def _ref(core, container):
 	return core.make_ref(core.host_registry.local_host_id(), container.id[:core.CONTAINER_ID_LENGTH])
 
 
+def _opens(core, name):
+	"""A name in the result of an update: it opens the container it left, not the one it was asked for."""
+	return core.buttons.link(name, f"open|{_ref(core, client.containers.get(name))}")
+
+
 COMPOSE = f"""
 name: dcbtest
 services:
@@ -708,6 +715,59 @@ def test_a_container_on_anothers_network_outside_compose_follows_it():
 		cleanup()
 
 
+def test_the_apps_behind_a_vpn_stay_on_their_version():
+	"""
+	They are created again when it is updated, for their network, and it was
+	by their tag: with the update check having pulled the new image onto it,
+	they went up a version too, and only the VPN was named.
+	"""
+	_setup()
+	core, sent = _load()
+	try:
+		old = publish("1")
+		vpn = run("vpn")
+		app = run("app", network_mode=f"container:{vpn.id}")
+		assert app.image.id == vpn.image.id
+		old = app.image.id
+		publish("2")
+		# What the check for updates does.
+		new = client.images.pull(f"{IMAGE}:latest").id
+		assert new != old
+		ok, result = core.perform_container_update(_ref(core, vpn), vpn.name)
+		assert ok, (result, sent)
+		vpn, app = fetch("vpn"), fetch("app")
+		assert vpn.image.id == new and app.image.id == old, (vpn.image.id, app.image.id, old, new)
+		assert app.attrs["HostConfig"]["NetworkMode"] == f"container:{vpn.id}" and app.status == "running"
+		assert app.attrs["Config"]["Image"] == f"{IMAGE}:latest" and client.images.get(f"{IMAGE}:latest").id == new
+	finally:
+		cleanup()
+
+
+def test_a_cleared_entrypoint_stays_cleared():
+	"""Docker says nothing of it but its absence, and the updated container took the image's."""
+	from compose_generator import ComposeGenerator
+	_setup()
+	try:
+		entrypoint = 'ENTRYPOINT ["/bin/echo", "soy la imagen"]'
+		publish("1", entrypoint)
+		label = ["--label", "dcbtest=1"]
+		for name, extra in (("cleared", ["--entrypoint", ""]), ("asitis", [])):
+			done = subprocess.run(["docker", "run", "-d", *label, "--name", PREFIX + name, *extra, f"{IMAGE}:latest",
+									"sleep", "300"], capture_output=True, text=True)
+			assert done.returncode == 0, done.stderr
+		document = ComposeGenerator("cleared", docker_update.extract_container_config(fetch("cleared"))).to_yaml()
+		assert "entrypoint: []" in document, document
+		publish("2", entrypoint)
+		result, errors = update(fetch("cleared"))
+		assert result == "updated_container", (result, errors)
+		after = fetch("cleared")
+		assert after.status == "running" and not [part for part in after.attrs["Config"]["Entrypoint"] or [] if part], after.attrs["Config"]["Entrypoint"]
+		assert after.attrs["Config"]["Labels"]["app.version"] == "2"
+		assert docker_update.extract_container_config(fetch("asitis"))["entrypoint"] is None
+	finally:
+		cleanup()
+
+
 def test_a_single_update_through_the_bot_ends_in_its_summary():
 	_setup()
 	core, sent = _load()
@@ -719,7 +779,7 @@ def test_a_single_update_through_the_bot_ends_in_its_summary():
 		core.update_container(_ref(core, container), container.name)
 		# The test image is called `app` and sets APP_VERSION: the variable
 		# named after the image, which is how official images say it.
-		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{container.name}</td>"
+		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{_opens(core, container.name)}</td>"
 							"<td>1 → <b>2</b></td></tr>\n</table>"), sent
 		assert fetch("single").id != container.id
 	finally:
@@ -875,6 +935,22 @@ services:
 """
 
 
+def _before_api(version):
+	"""Whether this Docker is older than the one that brought that API: 1.42 is 23, 1.44 is 25, 1.45 is 26."""
+	return docker.utils.version_lt(client.api._version, version)
+
+
+def _monster():
+	"""MONSTER and how many containers it makes, without what this Docker, and the Compose of its day, do not know."""
+	document, containers = MONSTER, 14
+	if _before_api("1.45"):
+		# A volume's subpath came with 26.
+		document, containers = document[:document.index("  subpath:\n")] + document[document.index("  tmpfsmode:\n"):], 13
+	if _before_api("1.42"):
+		document = "".join(line for line in document.splitlines(True) if "annotations:" not in line)
+	return document, containers
+
+
 def _compose_project(document, extra_files=None):
 	"""Writes a compose project to a temporary directory and brings it up."""
 	directory = tempfile.mkdtemp()
@@ -938,9 +1014,10 @@ def test_every_service_of_a_monstrous_compose_survives_its_update():
 		client.containers.run(BASE, ["mkdir", "-p", "/v/inner"], remove=True,
 								volumes={f"{PREFIX}sub": {"bind": "/v", "mode": "rw"}})
 		publish("1")
-		_compose_project(MONSTER, {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
+		monster, containers = _monster()
+		_compose_project(monster, {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
 		before = {name: c.attrs for name, c in _project_containers().items()}
-		assert len(before) == 14, sorted(before)
+		assert len(before) == containers, sorted(before)
 		publish("2")
 		failed = []
 		for name in sorted(before):
@@ -1121,6 +1198,40 @@ def test_what_the_bot_shares_a_network_with_is_not_updated():
 		cleanup()
 
 
+def test_one_that_might_be_the_bot_is_not_updated_when_the_bot_does_not_know_itself():
+	"""It was stopped as any other, and the bot with it: off, until someone started it by hand."""
+	image = f"{REGISTRY}/dcbtest/docker-controller-bot"
+	_setup()
+	core, sent = _load()
+	ids, name = core.own_container_ids, core.CONTAINER_NAME
+	core.own_container_ids, core.CONTAINER_NAME = lambda *args: [], None
+	core.forget_own_container()
+	try:
+		publish("1")
+		publish("1", image=image)
+		container = client.containers.run(f"{image}:latest", name=f"{PREFIX}maybe", detach=True, labels=LABEL)
+		other = run("other")
+		publish("2", image=image)
+		publish("2")
+		core.update_containers([(_ref(core, container), container.name), (_ref(core, other), other.name)])
+		assert fetch("maybe").id == container.id and fetch("maybe").status == "running", sent
+		assert fetch("other").id != other.id, "los demás sí"
+		assert core.get_text("error_update_maybe_the_bot", "").split("\n")[1] in sent[-1], sent[-1]
+		# Nor does a pass try it, to be turned down every time: it is announced.
+		client.containers.get(container.name).remove(force=True)
+		publish("1", image=image)
+		client.containers.run(f"{image}:latest", name=f"{PREFIX}maybe", detach=True, labels=dict(LABEL, **{"DCB-Auto-Update": ""}))
+		publish("2", image=image)
+		monitor = core.DockerUpdateMonitor()
+		sent.clear()
+		monitor._check_fleet(cold_cache=False)
+		assert monitor._auto_targets == [] and any(core.get_text("available_updates", 1) in (said or "") for said in sent), sent
+	finally:
+		core.own_container_ids, core.CONTAINER_NAME = ids, name
+		core.forget_own_container()
+		cleanup()
+
+
 def test_a_batch_with_a_vpn_and_what_runs_behind_it_updates_both():
 	"""
 	Updating `vpn` recreates `app`, so `app`'s reference in the batch points
@@ -1165,16 +1276,19 @@ def test_a_batch_deletes_the_old_image_its_containers_shared_once_it_is_over():
 		old = publish("7.0")
 		first, second = run("img-a"), run("img-b")
 		new = publish("7.1")
-		seen = []
+		seen, left = [], []
 
 		def perform(*args, **kwargs):
 			outcome = real_perform(*args, **kwargs)
 			seen.append(present(old))
+			left.append(outcome.ref)
 			return outcome
 
 		core.perform_container_update = perform
 		core.update_containers([(_ref(core, first), first.name), (_ref(core, second), second.name)])
 		assert seen == [True, True], f"se borró la imagen vieja en mitad del lote: {seen}"
+		# Which container each one is now, for its name in the result to open it.
+		assert left == [_ref(core, fetch("img-a")), _ref(core, fetch("img-b"))] and _ref(core, first) not in left, left
 		assert sent[-1].startswith(core.get_text("updated_batch", 2, 2)), sent[-1]
 
 		deadline = time.time() + 60
@@ -1265,22 +1379,28 @@ def test_docker_run_oddities_survive_their_update():
 		# was the next container's on that address.
 		# And a network given by its short id with endpoint options, which
 		# Docker lists twice; created on both, it would not start.
+		# Two networks in a run, and a MAC for one of them, are Docker 25's.
 		later = [
-			["run", "-d", *label, "--name", f"{PREFIX}byid",
-				"--network", f"name={client.networks.get(f'{PREFIX}idnet').id},mac-address=02:42:ac:1f:e8:0b",
-				"--network", f"{PREFIX}gwb", image],
 			["run", "-d", *label, "--name", f"{PREFIX}holder", "--network", f"{PREFIX}dyn", image],
 			["run", "-d", *label, "--name", f"{PREFIX}dyn", "--network", f"{PREFIX}gwb", image],
 			["network", "connect", f"{PREFIX}dyn", f"{PREFIX}dyn"],
 			["rm", "-f", "-v", f"{PREFIX}holder"],
-			["run", "-d", *label, "--name", f"{PREFIX}byshort",
-				"--network", f"name={client.networks.get(f'{PREFIX}short').id[:12]},ip=172.31.234.30{gw_main}",
-				"--network", f"name={PREFIX}short2,mac-address=02:aa:00:00:02:40{gw_second}", image],
 		]
+		names.append("dyn")
+		several_networks = not _before_api("1.44")
+		if several_networks:
+			later += [
+				["run", "-d", *label, "--name", f"{PREFIX}byid",
+					"--network", f"name={client.networks.get(f'{PREFIX}idnet').id},mac-address=02:42:ac:1f:e8:0b",
+					"--network", f"{PREFIX}gwb", image],
+				["run", "-d", *label, "--name", f"{PREFIX}byshort",
+					"--network", f"name={client.networks.get(f'{PREFIX}short').id[:12]},ip=172.31.234.30{gw_main}",
+					"--network", f"name={PREFIX}short2,mac-address=02:aa:00:00:02:40{gw_second}", image],
+			]
+			names.append("byid")
 		for command in later:
 			done = subprocess.run(["docker", *command], capture_output=True, text=True)
 			assert done.returncode == 0, (command, done.stderr)
-		names += ["byid", "dyn"]
 		before = {name: fetch(name).attrs for name in names}
 		publish("2")
 		found = {}
@@ -1317,6 +1437,8 @@ def test_docker_run_oddities_survive_their_update():
 		# first under the short id and under its name: it came back connected
 		# to the second after the create, which Docker 25 to 28 do without the
 		# MAC asked for, and the first lost its gateway priority.
+		if not several_networks:
+			return
 		result, errors = update(fetch("byshort"))
 		assert result == "updated_container", (result, errors)
 		byshort = fetch("byshort")
@@ -1371,7 +1493,7 @@ def test_the_compose_of_every_monstrous_service_is_a_valid_file():
 		client.containers.run(BASE, ["mkdir", "-p", "/v/inner"], remove=True,
 								volumes={f"{PREFIX}sub": {"bind": "/v", "mode": "rw"}})
 		publish("1")
-		_compose_project(MONSTER, {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
+		_compose_project(_monster()[0], {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
 		invalid = {}
 		for name, container in sorted(_project_containers().items()):
 			document = ComposeGenerator(name, docker_update.extract_container_config(container)).to_yaml()
@@ -1382,6 +1504,32 @@ def test_the_compose_of_every_monstrous_service_is_a_valid_file():
 			if done.returncode:
 				invalid[name] = done.stderr.strip() + "\n" + document
 		assert not invalid, "\n\n".join(f"{n}: {e}" for n, e in invalid.items())
+	finally:
+		cleanup()
+
+
+def test_the_compose_of_what_is_run_by_hand_is_a_valid_file():
+	"""Compose refused an address without a port, a container named by an id that is gone, and a word that looks like a number."""
+	from compose_generator import ComposeGenerator
+	_setup()
+	core, _sent = _load()
+	try:
+		publish("1")
+		image, label = f"{IMAGE}:latest", ["--label", "dcbtest=1"]
+		for command in (["--name", f"{PREFIX}vpn", "-p", "127.0.0.1::80"],
+						["--name", f"{PREFIX}app", "--network", f"container:{PREFIX}vpn", "--label", "commit=1234e56", "-e", "N=1e3",
+							"--memory", "64m", "--memory-swap", "96m", "--cpu-quota", "50000"]):
+			done = subprocess.run(["docker", "run", "-d", *label, *command, image], capture_output=True, text=True)
+			assert done.returncode == 0, done.stderr
+		for name, expected in (("vpn", "'127.0.0.1::80'"), ("app", f"container:{PREFIX}vpn")):
+			document = core.generate_docker_compose(fetch(name))
+			assert expected in document, document
+			directory = tempfile.mkdtemp()
+			with open(os.path.join(directory, "compose.yaml"), "w") as handle:
+				handle.write(document)
+			done = subprocess.run(["docker", "compose", "config"], cwd=directory, capture_output=True, text=True)
+			assert done.returncode == 0, done.stderr + "\n" + document
+		assert "1234e56" in done.stdout and "memswap_limit" in done.stdout and "cpus: 0.5" in done.stdout, done.stdout
 	finally:
 		cleanup()
 
@@ -1421,7 +1569,7 @@ def test_an_update_says_which_version_it_goes_from_and_to():
 
 		sent.clear()
 		core.update_container(ref, container.name)
-		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{container.name}</td>"
+		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{_opens(core, container.name)}</td>"
 							"<td>1.4.2 → <b>2.0.0</b></td></tr>\n</table>"), sent[-1]
 	finally:
 		cleanup()
@@ -1436,7 +1584,8 @@ def test_with_extended_messages_the_result_says_the_versions_too():
 		container = run("versioned-ext")
 		publish("2", _versioned("3.2"))
 		core.update_container(_ref(core, container), container.name)
-		expected = core.update_result_text(core.host_registry.local_host_id(), container.name, "3.1", "3.2")
+		expected = core.update_result_text(core.host_registry.local_host_id(), container.name, "3.1", "3.2",
+										   ref=_ref(core, client.containers.get(container.name)))
 		assert expected in sent, sent
 	finally:
 		core.store.set("bot.extended_messages", False)
@@ -1453,7 +1602,7 @@ def test_the_event_monitor_says_why_a_container_stopped_and_when_it_is_unhealthy
 	core, _ = _load()
 	monitor = core.DockerEventMonitor(core.host_registry.local_host_id())
 	announced = []
-	monitor._announce = lambda message, detail=None, **kw: announced.append((message, detail))
+	monitor._announce = lambda message, detail=None, **kw: announced.append((core.buttons.without_buttons(message), detail))
 	reader = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
 	try:
 		reader.start()
@@ -1571,14 +1720,16 @@ volumes:
 		while time.time() < deadline and not (fetch("qb").attrs.get("State") or {}).get("OOMKilled"):
 			time.sleep(0.5)
 		owner = core.manager(core.host_registry.local_host_id())
+		# Each container it names opens its own.
+		named = lambda shown, name: core.buttons.link(shown, f"open|{core.container_ref(owner.host_id, fetch(name))}")
 		plex, _, can_start, gathered = owner.get_info(fetch("plex").id, PREFIX + "plex")
 		assert not can_start
 		# What it does with a new version is on its button now, not in the text.
 		assert (gathered["update_mode"], gathered["update_mode_label"]) == ("auto", core.LABEL_AUTO_UPDATE), gathered
 		for expected in ("💚", "<td>1.4.2</td>", f"({core.get_text('info_limit')}: 2 CPU)",
 							"/ 256.0 MiB", "25201 → 32400/tcp", f"<td><code>{PREFIX}cfg</code></td><td><code>/config</code></td>",
-							"<td><code>tmpfs</code></td><td><code>/transcode</code></td>", f"{core.get_text('info_depends_on')}: db",
-							f"{core.get_text('info_dependents')}: overseerr"):
+							"<td><code>tmpfs</code></td><td><code>/transcode</code></td>", f"{core.get_text('info_depends_on')}: {named('db', 'db')}",
+							f"{core.get_text('info_dependents')}: {named('overseerr', 'overseerr')}"):
 			assert expected in plex, (expected, plex)
 		qb, _, can_start, _ = owner.get_info(fetch("qb").id, PREFIX + "qb")
 		assert can_start
@@ -1586,11 +1737,11 @@ volumes:
 		# it, a plain 137 must not be described as a known out-of-memory kill.
 		oom_known = client.api.inspect_container(PREFIX + "qb")["State"]["OOMKilled"]
 		assert (core.get_text("info_oom") in qb) == oom_known, (oom_known, qb)
-		for expected in ("137 (SIGKILL)", f"<code>{PREFIX}vpn</code>",
+		for expected in ("137 (SIGKILL)", named(f"{PREFIX}vpn", "vpn"),
 							core.get_text("info_privileged"), f"<td>RAM</td><td>{core.get_text('info_limit')}: 32.0 MiB</td>"):
 			assert expected in qb, (expected, qb)
 		vpn_info, _, _, _ = owner.get_info(vpn.id, vpn.name)
-		assert f"{core.get_text('info_network_shared_by')}: {PREFIX}qb" in vpn_info, vpn_info
+		assert f"{core.get_text('info_network_shared_by')}: {named(f'{PREFIX}qb', 'qb')}" in vpn_info, vpn_info
 	finally:
 		cleanup()
 
@@ -1708,7 +1859,7 @@ def test_a_restart_from_the_bot_is_told_once_with_the_real_events():
 	monitor = core.DockerEventMonitor(host)
 	told = []
 	original = core.send_message, core.send_message_to_notification_channel
-	core.send_message = core.send_message_to_notification_channel = lambda chat_id=None, message=None, **kw: told.append(message)
+	core.send_message = core.send_message_to_notification_channel = lambda chat_id=None, message=None, **kw: told.append(core.buttons.without_buttons(message))
 	reader = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
 	on_the_host = lambda command: client.containers.run(BASE, command, remove=True, volumes={"/tmp": {"bind": "/host", "mode": "rw"}})
 	folder = f"{PREFIX}goes-away"
@@ -1749,7 +1900,26 @@ def test_starting_a_paused_container_resumes_it():
 		assert owner.start_container(container.short_id, container.name) is None
 		container.reload()
 		assert container.status == "running", container.status
-		assert sent == [core.get_text("resumed_container", container.name)], sent
+		assert sent == [core.get_text("resumed_container", _opens(core, container.name))], sent
+	finally:
+		cleanup()
+
+
+def test_what_was_just_stopped_is_not_listed_as_running():
+	"""
+	Docker 23 to 27 answer a stop before their list has it: read right away, as
+	the menu of /stop is painted again, it said running every time.
+	"""
+	_setup()
+	from docker_update import stop_container
+	import container_listing
+	try:
+		for number in range(5):
+			container = client.containers.run(BASE, ["sh", "-c", "trap 'exit 0' TERM; sleep 3600 & wait"],
+											  name=f"{PREFIX}listed-{number}", detach=True, labels=LABEL)
+			stop_container(container)
+			listed = {c.name: c.status for c in container_listing.list_containers(client, all=True)}
+			assert listed[container.name] == "exited", listed
 	finally:
 		cleanup()
 
@@ -1772,7 +1942,7 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 	host_registry.reset()
 	monitor = core.DockerEventMonitor("h_local")
 	announced, received = [], []
-	monitor._announce = lambda message, detail=None, **kw: announced.append(message)
+	monitor._announce = lambda message, detail=None, **kw: announced.append(core.buttons.without_buttons(message))
 	handle = monitor._handle_event
 	monitor._handle_event = lambda event: received.append(event.get("Action", "")) or handle(event)
 	thread = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
@@ -1786,10 +1956,12 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 			name=f"{PREFIX}ev-problems", detach=True, labels=dict(LABEL, **{"DCB-Notifications": "problems"}),
 			healthcheck={"test": ["CMD-SHELL", "test -f /ok"], "interval": 1_000_000_000, "retries": 1})
 		# 32m and not 8m, which was too little for runc itself now and then.
-		# Filled by `tail`, which reads /dev/zero as one endless line: a shell
-		# doubling a string got there late on a slow runner, and the test
-		# ended before the oom it was waiting for.
-		quiet = client.containers.run(BASE, ["sh", "-c", "sleep 1; tail /dev/zero"],
+		# Filled by `tail`, which reads /dev/zero as one endless line, and
+		# again and again: what is killed is `tail`, and the shell goes on.
+		# When running out of memory ended the container Docker could lose
+		# the oom, busy as it was with the end, and there was no other to
+		# wait for.
+		quiet = client.containers.run(BASE, ["sh", "-c", "while :; do sleep 1; tail /dev/zero; done"],
 									  name=f"{PREFIX}ev-quiet", detach=True, mem_limit="32m", memswap_limit="32m",
 									  labels=dict(LABEL, **{"DCB-Notifications": "none"}))
 		# Give both events time to arrive rather than relying on a fixed wait.
@@ -1800,6 +1972,7 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 			time.sleep(0.5)
 		plain.stop(timeout=5)
 		problems.stop(timeout=5)
+		quiet.kill()
 		time.sleep(3)
 	finally:
 		monitor.stop()
@@ -1828,7 +2001,8 @@ def test_a_prune_deletes_what_it_said_it_would():
 	"""
 	There is no dry run to ask: what is unused is worked out, and it is only
 	worth saying if it is what Docker then deletes. On the versions the bot
-	meets, which do not agree: 28 lists as unused a network in use.
+	meets, which do not agree: 28 lists as unused a network in use, and before
+	23 the volumes with a name went too.
 
 	Only on a Docker that is thrown away, and says so: it prunes all of it, and
 	not just what these tests made.
@@ -1850,9 +2024,16 @@ def test_a_prune_deletes_what_it_said_it_would():
 	for network in ("libre", "usada", "parada"):
 		client.networks.create(name(network), labels=labels)
 	client.networks.get(name("usada")).connect(name("viva"))
+	done = subprocess.run(["docker", "network", "create", "--config-only", "--label", "dcbtest=1", name("plantilla")], capture_output=True, text=True)
+	assert done.returncode == 0, done.stderr
 	client.networks.get(name("parada")).connect(name("creada"))
 	client.volumes.create(name("con-nombre"), labels=labels)
 	client.containers.create(BASE, name=name("anonimo"), volumes=["/datos"], labels=labels).remove()
+	# As an NFS share would be: with a name, and without one.
+	options = {"type": "tmpfs", "device": "tmpfs", "o": "size=1m"}
+	client.volumes.create(name("con-opciones"), driver_opts=options, labels=labels)
+	client.containers.create(BASE, name=name("opciones"), labels=labels, mounts=[docker.types.Mount(
+		"/datos", None, type="volume", driver_config=docker.types.DriverConfig("local", options))]).remove()
 	try:
 		names = lambda: {entry["Names"][0].lstrip("/") for entry in api.containers(all=True)}
 		networks = lambda: {network["Name"] for network in api.networks()}
@@ -1864,10 +2045,12 @@ def test_a_prune_deletes_what_it_said_it_would():
 			message, _details, _cleaned = getattr(owner, f"prune_{kind}")()
 			gone = before - there()
 			assert len(gone) == said.count, (kind, said, gone, message)
-			if kind in ("networks", "containers"):
+			if kind in ("networks", "containers") or said.names and kind == "volumes":
 				assert gone == set(said.names), (kind, said, gone)
-		assert name("con-nombre") in volumes() and name("usada") in networks() and {name("viva"), name("pausada")} <= names()
-		assert owner.prune_preview("builds") is not None
+		assert (name("con-nombre") in volumes()) != _before_api("1.42")
+		assert name("con-opciones") in volumes() and name("usada") in networks() and {name("viva"), name("pausada")} <= names()
+		# Before 23 it takes reading the whole disk, and is not told.
+		assert (owner.prune_preview("builds") is None) == _before_api("1.42")
 	finally:
 		cleanup()
 
