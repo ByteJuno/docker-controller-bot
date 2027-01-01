@@ -94,6 +94,7 @@ def _nothing_outside():
 		"get_image_comparison": lambda *a, **kw: {},
 		"comparison_message": lambda ref, name, comparison: f"¿{name}?",
 		"get_docker_tags": lambda *a, **kw: ["latest", "1.28"],
+		"get_array_donors_online": lambda: ["Ada"],
 		"register_bot_commands": lambda *a, **kw: None,
 		"build_telemetry_preview": lambda: ("{}", dcb._add_navigation(t.InlineKeyboardMarkup(), "settingsTelemetry")),
 	}
